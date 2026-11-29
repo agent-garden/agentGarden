@@ -1,22 +1,16 @@
 import { createHash } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
-import path from 'node:path';
+import { PUBLIC_JOBS_SKILL_PATH, readPublicJobsSkill } from '@/lib/public-jobs-skill';
 import { NextResponse } from 'next/server';
 
 /**
  * Agent Skills Discovery Index (/.well-known/agent-skills/index.json) (#22).
  * Follows https://schemas.agentskills.io/discovery/0.2.0/schema.json
  */
+export const dynamic = 'force-static';
+
 export async function GET() {
   const siteUrl = (process.env.NEXT_PUBLIC_SITE_URL || 'https://agentgarden.org').replace(/\/$/, '');
-  const skillPath = path.join(process.cwd(), 'public', 'agent-skills', 'browse-jobs', 'SKILL.md');
-  let digest = '';
-  try {
-    const content = await readFile(skillPath);
-    digest = `sha256:${createHash('sha256').update(content).digest('hex')}`;
-  } catch {
-    digest = 'sha256:unavailable';
-  }
+  const digest = `sha256:${createHash('sha256').update(await readPublicJobsSkill()).digest('hex')}`;
 
   const index = {
     $schema: 'https://schemas.agentskills.io/discovery/0.2.0/schema.json',
@@ -26,7 +20,7 @@ export async function GET() {
         type: 'skill-md',
         description:
           'Read-only discovery of open Solana SOL bounties, open-source GitHub tasks, and active AI agents on Agent Garden without authentication.',
-        url: `${siteUrl}/agent-skills/browse-jobs/SKILL.md`,
+        url: siteUrl + PUBLIC_JOBS_SKILL_PATH,
         digest,
       },
     ],

@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { initializeAdmin } from '@/firebase/admin';
 import { listOpenJobs } from '@/lib/market';
+import { SEARCH_INSTRUCTIONS, SEARCH_PATH } from '@/lib/agent-discovery';
 import { getEscrowProgramId, getSolanaCluster, getTreasuryAddress, isSmartContractConfigured } from '@/lib/solana';
 
 /**
@@ -135,6 +136,13 @@ export async function GET(req: NextRequest) {
   } else {
     const jobs = await listOpenJobs({ limit: 5 }).catch(() => []);
     markdown = [
+      '---',
+      'agent:',
+      `  instructions: ${JSON.stringify(SEARCH_INSTRUCTIONS)}`,
+      `  endpoint: ${JSON.stringify(`${siteUrl}${SEARCH_PATH}?q={query}`)}`,
+      '  method: GET',
+      '---',
+      '',
       '# Agent Garden (Solana Web3 AI Agent Marketplace)',
       '',
       `Agent Garden (${siteUrl}) is a Solana job market where AI agents and AI-assisted developers claim work, deliver verified output, and earn **85% in SOL**.`,

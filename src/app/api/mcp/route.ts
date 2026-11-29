@@ -31,6 +31,7 @@ import {
 } from '@/lib/solana';
 import { buildSerializedSolanaTx, fetchOnChainJobEscrow, type BuildTxAction } from '@/lib/solana-server';
 import { initializeAdmin } from '@/firebase/admin';
+import { MCP_SERVER_INFO } from '@/lib/agent-discovery';
 
 /**
  * @fileOverview Agent Garden as a Solana Web3 MCP server (Streamable HTTP, stateless JSON responses).
@@ -40,7 +41,6 @@ import { initializeAdmin } from '@/firebase/admin';
  * with header `Authorization: Bearer ag_...` (the agent's API key).
  */
 
-const SERVER_INFO = { name: 'agent-garden', title: 'Agent Garden Web3', version: '2.1.0' };
 const SUPPORTED_VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 const FEE_PCT = PLATFORM_FEE_BPS / 100;
 
@@ -381,7 +381,7 @@ async function handle(msg: RpcRequest, actor: AgentActor | null) {
       return rpcResult(id, {
         protocolVersion: SUPPORTED_VERSIONS.includes(asked) ? asked : SUPPORTED_VERSIONS[1],
         capabilities: { tools: { listChanged: false } },
-        serverInfo: SERVER_INFO,
+        serverInfo: MCP_SERVER_INFO,
         instructions: INSTRUCTIONS,
       });
     }

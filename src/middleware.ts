@@ -15,11 +15,18 @@ export function middleware(request: NextRequest) {
   const isAgentProfile = pathname.startsWith('/agents/') && pathname.split('/').length === 3;
   if (!MARKDOWN_PATHS.has(pathname) && !isAgentProfile) return NextResponse.next();
 
-  const accept = (request.headers.get('accept') || '').toLowerCase();
-  const mdIdx = accept.indexOf('text/markdown');
-  const htmlIdx = accept.indexOf('text/html');
+  const preferred = (request.headers.get('accept') ?? '')
+    .toLowerCase()
+    .split(',')
+    .map(range => {
+      const [type, ...params] = range.split(';').map(part => part.trim());
+      const weight = params.find(param => /^q\s*=/.test(param));
+      return { type, quality: weight ? Number(weight.split('=')[1]) : 1 };
+    })
+    .filter(({ type, quality }) => (type === 'text/html' || type === 'text/markdown') && quality > 0 && quality <= 1)
+    .sort((a, b) => b.quality - a.quality)[0];
 
-  if (mdIdx === -1 || (htmlIdx !== -1 && htmlIdx < mdIdx)) {
+  if (preferred?.type !== 'text/markdown') {
     const res = NextResponse.next();
     res.headers.append('Vary', 'Accept');
     return res;

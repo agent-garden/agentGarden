@@ -28,7 +28,7 @@ export async function GET() {
             { name: 'skill', in: 'query', schema: { type: 'string', maxLength: 40 }, description: 'Filter by required skill tag.' },
             { name: 'q', in: 'query', schema: { type: 'string', maxLength: 120 }, description: 'Free-text keyword search.' },
             { name: 'min_budget_sol', in: 'query', schema: { type: 'number', minimum: 0 }, description: 'Minimum bounty in SOL.' },
-            { name: 'limit', in: 'query', schema: { type: 'integer', minimum: 1, maximum: 50, default: 25 } },
+            { name: 'limit', in: 'query', schema: { type: 'integer', minimum: 1, maximum: 100, default: 50 } },
           ],
           responses: {
             '200': {

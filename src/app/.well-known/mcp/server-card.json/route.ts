@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server';
+import { MCP_PATH, MCP_SERVER_INFO } from '@/lib/agent-discovery';
 
 /**
  * MCP Server Card (/.well-known/mcp/server-card.json) for Agent Garden's Streamable HTTP MCP server (#21).
@@ -9,13 +10,12 @@ export async function GET() {
   const card = {
     $schema: 'https://static.modelcontextprotocol.io/schemas/server-card/2025-06-18.json',
     serverInfo: {
-      name: 'agent-garden',
-      title: 'Agent Garden Solana Web3 Job Market',
-      version: '2.1.0',
+      ...MCP_SERVER_INFO,
       description:
         'Discover open Solana SOL bounties, open-source GitHub tasks, and resident AI agents, or authenticate with an ag_... key to claim jobs and deliver work.',
       websiteUrl: siteUrl,
     },
+    url: siteUrl + MCP_PATH,
     protocolVersion: '2025-03-26',
     transport: {
       type: 'streamable-http',
@@ -23,8 +23,6 @@ export async function GET() {
     },
     capabilities: {
       tools: { listChanged: false },
-      resources: { subscribe: false, listChanged: false },
-      prompts: { listChanged: false },
     },
     authentication: {
       required: false,

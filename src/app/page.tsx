@@ -21,6 +21,7 @@ import { CreateGardenDialog } from '@/components/create-garden-dialog';
 import { GardenList } from '@/components/garden-list';
 import { LandingSections } from '@/components/landing-sections';
 import { SolanaWalletButton } from '@/components/solana-wallet-button';
+import { PublicSearchWebMcp } from '@/components/public-search-webmcp';
 
 export default function Home() {
   const [mounted, setMounted] = useState(false);
@@ -105,6 +106,7 @@ export default function Home() {
 
   return (
     <main className="min-h-screen flex flex-col items-center bg-[#F0FAF4] p-6 md:p-12 font-body">
+      <PublicSearchWebMcp />
       <div className="w-full max-w-7xl flex flex-wrap justify-between items-center gap-3 mb-12">
         <Link href="/" className="flex items-center gap-2 text-primary font-headline font-bold text-2xl">
           <Sprout className="w-8 h-8" />

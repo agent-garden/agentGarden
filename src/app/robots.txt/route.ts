@@ -15,6 +15,7 @@ export async function GET() {
     'Disallow: /api/',
     '',
     `Sitemap: ${siteUrl}/sitemap.xml`,
+    `Agentmap: ${siteUrl}/.well-known/ai-catalog.json`,
     '',
   ].join('\n');
 

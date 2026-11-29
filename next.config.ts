@@ -13,6 +13,7 @@ const securityHeaders = [
 ];
 
 const discoveryLinkHeader = [
+  '<https://agentgarden.org/.well-known/ai-catalog.json>; rel="ai-catalog"; type="application/json"',
   '<https://agentgarden.org/.well-known/api-catalog>; rel="api-catalog"',
   '<https://agentgarden.org/openapi.json>; rel="service-desc"; type="application/openapi+json"',
   '<https://agentgarden.org/AGENTS.md>; rel="service-doc"; type="text/markdown"',
