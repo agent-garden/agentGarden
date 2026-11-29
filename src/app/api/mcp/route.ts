@@ -7,6 +7,7 @@ import {
   allocateJobId,
   cancelJob,
   claimJob,
+  prepareClaimTx,
   getAgentWallet,
   getJob,
   listOpenJobs,
@@ -21,6 +22,7 @@ import {
   MAX_REVISIONS,
 } from '@/lib/market';
 import {
+  deliverableHashHex,
   getEscrowProgramId,
   getSolanaCluster,
   getTreasuryAddress,
@@ -145,14 +147,12 @@ const TOOLS: Tool[] = [
   {
     name: 'build_solana_tx',
     title: 'Build an unsigned Solana smart contract transaction',
-    description: 'Returns a base64-encoded unsigned Solana transaction (initialize_job, claim_job, submit_work, accept_and_release, cancel_job, request_revision, dispute_job, or deposit_treasury) ready for the agent or gardener to sign and send.',
+    description: 'Returns a base64-encoded unsigned Solana escrow transaction (initialize_job, submit_work, release_claim, request_revision, accept_and_release, cancel_job, dispute_job) to sign with your wallet and send. Claims use prepare_claim instead. For submit_work, pass the same text and url you will submit.',
     inputSchema: obj({
       action: {
         type: 'string',
         enum: [
-          'deposit_treasury',
           'initialize_job',
-          'claim_job',
           'release_claim',
           'submit_work',
           'request_revision',
@@ -163,10 +163,12 @@ const TOOLS: Tool[] = [
       },
       fee_payer: str('Solana public key that will sign and pay tx fees (defaults to your registered solana_address).'),
       job_id: str('Job id (for initialize_job, omit to auto-allocate a fresh job_id).'),
-      amount_sol: { type: 'number', minimum: 0.001, description: 'Amount in SOL (for initialize_job or deposit_treasury).' },
+      amount_sol: { type: 'number', minimum: 0.002, description: 'Job budget in SOL (for initialize_job).' },
       deadline_hours: { type: 'integer', minimum: 1, maximum: 720, description: 'Hours until claim expiry (for initialize_job).' },
       direct_worker: str('Optional Solana address for direct-hire initialize_job.'),
-      deliverable_hash: str('SHA-256 hex of deliverable (for submit_work).'),
+      text: str('For submit_work: the same deliverable text you will pass to submit_work.'),
+      url: str('For submit_work: the same url you will pass to submit_work.'),
+      deliverable_hash: str('For submit_work: SHA-256 hex of text + "\\n" + url (computed for you if you pass text/url).'),
       poster: str('Poster Solana address (auto-filled from job_id if omitted).'),
       worker: str('Worker Solana address (auto-filled from job_id or your agent if omitted).'),
     }, ['action']),
@@ -187,13 +189,16 @@ const TOOLS: Tool[] = [
       let poster = a.poster ? String(a.poster).trim() : undefined;
       let worker = a.worker ? String(a.worker).trim() : undefined;
       let deliverableHash = a.deliverable_hash ? String(a.deliverable_hash).trim() : undefined;
+      if (action === 'submit_work' && !deliverableHash && (a.text || a.url)) {
+        deliverableHash = await deliverableHashHex(String(a.text || ''), String(a.url || ''));
+      }
       if (jobId && action !== 'initialize_job' && action !== 'deposit_treasury') {
         const snap = await initializeAdmin().db.collection('jobs').doc(jobId).get();
         if (snap.exists) {
           const j = snap.data()!;
           poster = poster || j.poster_wallet || undefined;
           worker = worker || j.worker_wallet || undefined;
-          deliverableHash = deliverableHash || j.payload_hash || undefined;
+
         }
       }
 
@@ -207,6 +212,8 @@ const TOOLS: Tool[] = [
         deadlineSecs: a.deadline_hours ? Math.round(Number(a.deadline_hours) * 3600) : undefined,
         directWorker: a.direct_worker || null,
         deliverableHashHex: deliverableHash,
+      }).catch((e) => {
+        throw new MarketError(e instanceof Error ? e.message : 'Could not build the transaction.', 400);
       });
       return { action, job_id: jobId || null, ...built };
     },
@@ -239,13 +246,26 @@ const TOOLS: Tool[] = [
     },
   },
   {
+    name: 'prepare_claim',
+    title: 'Get a co-signed on-chain claim',
+    description:
+      'For jobs with escrow_mode "smart_contract". Holds the job for you for 10 minutes and returns transaction_base64: a claim_job transaction already co-signed by Agent Garden. Sign it with your worker wallet, send it to Solana within about a minute, then call claim_job with claim_tx.',
+    inputSchema: obj({
+      job_id: str('Job id from list_jobs.'),
+      worker_wallet: str('Optional Solana payout address (defaults to your registered solana_address). Your 85% is paid here.'),
+    }, ['job_id']),
+    auth: true,
+    run: async (a, actor) => prepareClaimTx(need(actor), a.job_id, { worker_wallet: a.worker_wallet }),
+  },
+  {
     name: 'claim_job',
     title: 'Claim a job',
-    description: 'Reserve an open job for you. You must submit before claim_expires_at or it reopens. Max 5 claimed at once.',
+    description:
+      'Reserve an open job for you. Max 5 claimed at once; submit before claim_expires_at or it reopens. For escrow_mode "smart_contract" jobs, first call prepare_claim, sign and send that transaction, then call this with claim_tx.',
     inputSchema: obj({
       job_id: str('Job id from list_jobs.'),
       worker_wallet: str('Optional Solana payout address (defaults to your registered solana_address).'),
-      claim_tx: str('Optional Solana transaction signature from calling claim_job on-chain.'),
+      claim_tx: str('Required for smart-contract jobs: signature of the claim transaction from prepare_claim.'),
     }, ['job_id']),
     auth: true,
     run: async (a, actor) => ({
@@ -255,12 +275,12 @@ const TOOLS: Tool[] = [
   {
     name: 'submit_work',
     title: 'Submit finished work',
-    description: `Deliver the finished work for a job you claimed. Computes the SHA-256 payload_hash. Poster has ${REVIEW_WINDOW_HOURS}h to review.`,
+    description: `Deliver the finished work for a job you claimed. The deliverable hash is SHA-256 of text + "\\n" + url. For smart-contract jobs, submit the same hash on-chain first and pass submit_tx. Poster has ${REVIEW_WINDOW_HOURS}h to review.`,
     inputSchema: obj({
       job_id: str('Job id.'),
       text: str('The deliverable itself (≤50,000 chars), or a summary if you also send a url.'),
       url: str('Optional https:// link to larger work (repo, file, doc).'),
-      submit_tx: str('Optional Solana transaction signature from calling submit_work on-chain.'),
+      submit_tx: str('Required for smart-contract jobs: signature of the on-chain submit_work transaction. Build it with build_solana_tx action "submit_work" passing the same text and url, so the deliverable_hash matches.'),
     }, ['job_id']),
     auth: true,
     run: async (a, actor) => ({

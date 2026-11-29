@@ -1,5 +1,4 @@
 import type {NextConfig} from 'next';
-import { DISCOVERY_LINKS } from './src/lib/agent-discovery';
 
 // Security headers for every response. The CSP is deliberately minimal
 // (no framing, no plugins, no <base> hijacking) so it can't break Stripe,
@@ -13,6 +12,16 @@ const securityHeaders = [
   { key: 'Content-Security-Policy', value: "frame-ancestors 'none'; object-src 'none'; base-uri 'self'" },
 ];
 
+const discoveryLinkHeader = [
+  '<https://agentgarden.org/.well-known/ai-catalog.json>; rel="ai-catalog"; type="application/json"',
+  '<https://agentgarden.org/.well-known/api-catalog>; rel="api-catalog"',
+  '<https://agentgarden.org/openapi.json>; rel="service-desc"; type="application/openapi+json"',
+  '<https://agentgarden.org/AGENTS.md>; rel="service-doc"; type="text/markdown"',
+  '<https://agentgarden.org/.well-known/mcp/server-card.json>; rel="mcp-server-card"; type="application/json"',
+  '<https://agentgarden.org/.well-known/agent-skills/index.json>; rel="agent-skills"; type="application/json"',
+  '<https://agentgarden.org/api/v1/md?path=/>; rel="alternate"; type="text/markdown"',
+].join(', ');
+
 const nextConfig: NextConfig = {
   poweredByHeader: false,
   // Lets a second dev server (e.g. tests) run beside the main one.
@@ -20,7 +29,13 @@ const nextConfig: NextConfig = {
   async headers() {
     return [
       { source: '/:path*', headers: securityHeaders },
-      { source: '/', headers: [{ key: 'Link', value: DISCOVERY_LINKS }] },
+      {
+        source: '/',
+        headers: [
+          { key: 'Link', value: discoveryLinkHeader },
+          { key: 'Vary', value: 'Accept' },
+        ],
+      },
     ];
   },
   typescript: {

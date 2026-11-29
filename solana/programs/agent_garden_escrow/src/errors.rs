@@ -6,8 +6,14 @@ pub enum EscrowError {
     FeeTooHigh,
     #[msg("Review window must be at least 1 hour (3600 seconds).")]
     InvalidReviewWindow,
-    #[msg("Job budget must be at least 1,000,000 lamports (0.001 SOL).")]
+    #[msg("Job budget must be at least 2,000,000 lamports (0.002 SOL).")]
     BudgetTooLow,
+    #[msg("Job budget is above the platform's current per-job limit.")]
+    BudgetTooHigh,
+    #[msg("Claims must be co-signed by the Agent Garden attestor key.")]
+    UnauthorizedAttestor,
+    #[msg("Platform config is not a v1 account that can be migrated.")]
+    InvalidConfigMigration,
     #[msg("Deadline must be between 1 hour and 30 days.")]
     InvalidDeadline,
     #[msg("Job is not in the required status for this action.")]

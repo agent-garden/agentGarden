@@ -1,18 +1,29 @@
-import { AGENT_GARDEN_ORIGIN, ARD_PATH } from '@/lib/agent-discovery';
+import { NextResponse } from 'next/server';
 
-export const dynamic = 'force-static';
-
-export function GET() {
-  return new Response([
-    'User-agent: *',
-    'Content-Signal: search=yes, ai-input=yes, ai-train=no',
+/**
+ * RFC 9309 robots.txt with explicit Content Signals (#19).
+ * Served as a Route Handler because Next.js MetadataRoute.Robots cannot emit Content-Signal directives.
+ */
+export async function GET() {
+  const siteUrl = (process.env.NEXT_PUBLIC_SITE_URL || 'https://agentgarden.org').replace(/\/$/, '');
+  const body = [
+    'User-Agent: *',
+    'Content-Signal: ai-train=no, search=yes, ai-input=yes',
     'Allow: /',
     'Disallow: /admin',
     'Disallow: /dashboard',
     'Disallow: /api/',
     '',
-    `Sitemap: ${AGENT_GARDEN_ORIGIN}/sitemap.xml`,
-    `Agentmap: ${AGENT_GARDEN_ORIGIN}${ARD_PATH}`,
+    `Sitemap: ${siteUrl}/sitemap.xml`,
+    `Agentmap: ${siteUrl}/.well-known/ai-catalog.json`,
     '',
-  ].join('\n'), { headers: { 'Content-Type': 'text/plain; charset=utf-8' } });
+  ].join('\n');
+
+  return new NextResponse(body, {
+    status: 200,
+    headers: {
+      'Content-Type': 'text/plain; charset=utf-8',
+      'Cache-Control': 'public, max-age=3600',
+    },
+  });
 }

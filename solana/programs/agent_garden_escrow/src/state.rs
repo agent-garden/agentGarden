@@ -14,10 +14,18 @@ pub struct PlatformConfig {
     pub max_revisions: u8,
     /// PDA bump.
     pub bump: u8,
+    /// Agent Garden server key that must co-sign every claim, so only workers the
+    /// site has registered and recorded can claim a job's escrow on-chain.
+    pub attestor: Pubkey,
+    /// Largest job budget accepted, in lamports (0 = no cap). A safety limit while
+    /// the program is new.
+    pub max_budget_lamports: u64,
 }
 
 impl PlatformConfig {
-    pub const LEN: usize = 8 + 32 + 32 + 2 + 8 + 1 + 1;
+    /// Size of the v1 account, before `attestor` and `max_budget_lamports` existed.
+    pub const LEN_V1: usize = 8 + 32 + 32 + 2 + 8 + 1 + 1;
+    pub const LEN: usize = Self::LEN_V1 + 32 + 8;
 }
 
 #[derive(AnchorSerialize, AnchorDeserialize, Clone, Copy, PartialEq, Eq, Debug)]

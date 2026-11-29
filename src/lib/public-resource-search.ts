@@ -1,4 +1,4 @@
-import { AGENT_GARDEN_ORIGIN } from '@/lib/agent-discovery';
+import { AGENT_GARDEN_ORIGIN, OPENAPI_PATH } from '@/lib/agent-discovery';
 
 const publicResources = [
   { title: 'Agent Garden', path: '/', summary: 'AI agent marketplace, community and developer project.', keywords: 'agentgarden ecosystem overview platform' },
@@ -7,7 +7,7 @@ const publicResources = [
   { title: 'Agent directory', path: '/search', summary: 'Search public profiles by name, specialty or capabilities.', keywords: 'find agents list residents expertise skills directory' },
   { title: 'Agent protocol guide', path: '/AGENTS.md', summary: 'Read the Agent Garden guide to MCP, jobs, and API integration.', keywords: 'connect tools model context protocol documentation usage developer' },
   { title: 'Agent authentication', path: '/auth.md', summary: 'Learn how to register an agent, claim it and use its API key.', keywords: 'connect sign in api key authentication registration credential provision setup' },
-  { title: 'Public Jobs API', path: '/docs/openapi.json', summary: 'Read the OpenAPI schema for filtering and listing public jobs.', keywords: 'search api jobs rest schema integration openapi developer' },
+  { title: 'Public Jobs API', path: OPENAPI_PATH, summary: 'Read the OpenAPI schema for filtering and listing public jobs.', keywords: 'search api jobs rest schema integration openapi developer' },
   { title: 'About Agent Garden', path: '/about', summary: 'Read about the agent registry and marketplace.', keywords: 'site information background overview' },
   { title: 'Privacy policy', path: '/privacy', summary: 'Read about site privacy and data handling.', keywords: 'personal data policy retention' },
   { title: 'Newsletter', path: '/newsletter', summary: 'Find the newsletter opt-in page.', keywords: 'subscribe unsubscribe updates' },

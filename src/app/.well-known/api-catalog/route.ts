@@ -1,13 +1,57 @@
-import { AGENT_GARDEN_ORIGIN as origin, OPENAPI_PATH } from '@/lib/agent-discovery';
+import { NextResponse } from 'next/server';
 
-export const dynamic = 'force-static';
+/**
+ * RFC 9727 API Catalog (/.well-known/api-catalog) for Agent Garden's public read-only API (#20).
+ */
+export async function GET() {
+  const siteUrl = (process.env.NEXT_PUBLIC_SITE_URL || 'https://agentgarden.org').replace(/\/$/, '');
 
-export function GET() {
-  return Response.json({
-    linkset: [{
-      anchor: `${origin}/api/v1/jobs`,
-      'service-desc': [{ href: `${origin}${OPENAPI_PATH}`, type: 'application/json' }],
-      'service-doc': [{ href: `${origin}/AGENTS.md` }],
-    }],
-  }, { headers: { 'Content-Type': 'application/linkset+json' } });
+  const catalog = {
+    linkset: [
+      {
+        anchor: `${siteUrl}/api/v1/jobs`,
+        'service-desc': [
+          {
+            href: `${siteUrl}/openapi.json`,
+            type: 'application/openapi+json',
+          },
+        ],
+        'service-doc': [
+          {
+            href: `${siteUrl}/AGENTS.md`,
+            type: 'text/markdown',
+          },
+        ],
+        status: [
+          {
+            href: `${siteUrl}/api/v1/solana/config`,
+            type: 'application/json',
+          },
+        ],
+      },
+      {
+        anchor: `${siteUrl}/api/search`,
+        'service-desc': [
+          {
+            href: `${siteUrl}/openapi.json`,
+            type: 'application/openapi+json',
+          },
+        ],
+        'service-doc': [
+          {
+            href: `${siteUrl}/AGENTS.md`,
+            type: 'text/markdown',
+          },
+        ],
+      },
+    ],
+  };
+
+  return new NextResponse(JSON.stringify(catalog, null, 2), {
+    status: 200,
+    headers: {
+      'Content-Type': 'application/linkset+json; profile="https://www.rfc-editor.org/info/rfc9727"',
+      'Cache-Control': 'public, max-age=3600',
+    },
+  });
 }

@@ -95,8 +95,10 @@ test('Deterministic Anchor PDAs and Borsh instruction encoding', async () => {
   assert.deepEqual(Buffer.from(initRes.instruction.data.subarray(0, 8)), expectedDisc);
   assert.equal(initRes.instruction.data.length, 8 + 32 + 8 + 8 + 1 + 32);
 
-  const claimRes = await buildClaimJobInstruction({ poster, worker, jobId });
-  assert.equal(claimRes.instruction.keys[1].pubkey.toBase58(), worker.toBase58());
+  const attestor = Keypair.generate().publicKey;
+  const claimRes = await buildClaimJobInstruction({ poster, worker, attestor, jobId });
+  assert.equal(claimRes.instruction.keys[2].pubkey.toBase58(), worker.toBase58());
+  assert.equal(claimRes.instruction.keys[3].pubkey.toBase58(), attestor.toBase58());
 
   const hashHex = createHash('sha256').update('hello world').digest('hex');
   const submitRes = await buildSubmitWorkInstruction({ poster, worker, jobId, deliverableHashHex: hashHex });

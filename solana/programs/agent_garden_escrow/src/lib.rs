@@ -9,7 +9,8 @@ use state::{JobEscrow, JobStatus, PlatformConfig};
 
 declare_id!("EMfkXhVANcoRC2u9Ti2j6W7zkCd7PhtZCNa8eLkAYyXZ");
 
-pub const MIN_BUDGET_LAMPORTS: u64 = 1_000_000; // 0.001 SOL
+// 0.002 SOL, so the worker's 85% (0.0017 SOL) clears the rent-exempt minimum of a brand-new wallet.
+pub const MIN_BUDGET_LAMPORTS: u64 = 2_000_000;
 pub const MIN_DEADLINE_SECS: i64 = 3_600; // 1 hour
 pub const MAX_DEADLINE_SECS: i64 = 720 * 3_600; // 30 days
 pub const MAX_FEE_BPS: u16 = 5_000; // 50%
@@ -24,6 +25,8 @@ pub mod agent_garden_escrow {
         fee_bps: u16,
         review_window_secs: i64,
         max_revisions: u8,
+        attestor: Pubkey,
+        max_budget_lamports: u64,
     ) -> Result<()> {
         require!(fee_bps <= MAX_FEE_BPS, EscrowError::FeeTooHigh);
         require!(review_window_secs >= MIN_DEADLINE_SECS, EscrowError::InvalidReviewWindow);
@@ -35,6 +38,8 @@ pub mod agent_garden_escrow {
         config.review_window_secs = review_window_secs;
         config.max_revisions = max_revisions;
         config.bump = ctx.bumps.config;
+        config.attestor = attestor;
+        config.max_budget_lamports = max_budget_lamports;
 
         emit!(PlatformUpdated {
             authority: config.authority,
@@ -45,12 +50,50 @@ pub mod agent_garden_escrow {
         Ok(())
     }
 
+    /// One-time upgrade of a v1 config account: grows it and sets the attestor and
+    /// per-job cap. Only the platform authority can run it.
+    pub fn migrate_config(ctx: Context<MigrateConfig>, attestor: Pubkey, max_budget_lamports: u64) -> Result<()> {
+        let config_info = ctx.accounts.config.to_account_info();
+        require_keys_eq!(*config_info.owner, crate::ID, EscrowError::InvalidConfigMigration);
+        require!(config_info.data_len() == PlatformConfig::LEN_V1, EscrowError::InvalidConfigMigration);
+        {
+            let data = config_info.try_borrow_data()?;
+            require!(data[..8] == *PlatformConfig::DISCRIMINATOR, EscrowError::InvalidConfigMigration);
+            let stored_authority = Pubkey::try_from(&data[8..40]).map_err(|_| EscrowError::InvalidConfigMigration)?;
+            require_keys_eq!(stored_authority, ctx.accounts.authority.key(), EscrowError::InvalidConfigMigration);
+        }
+
+        let rent = Rent::get()?.minimum_balance(PlatformConfig::LEN);
+        let top_up = rent.saturating_sub(config_info.lamports());
+        if top_up > 0 {
+            system_program::transfer(
+                CpiContext::new(
+                    ctx.accounts.system_program.to_account_info(),
+                    Transfer {
+                        from: ctx.accounts.authority.to_account_info(),
+                        to: config_info.clone(),
+                    },
+                ),
+                top_up,
+            )?;
+        }
+        #[allow(deprecated)]
+        config_info.realloc(PlatformConfig::LEN, true)?;
+        let mut data = config_info.try_borrow_mut_data()?;
+        let base = PlatformConfig::LEN_V1;
+        data[base..base + 32].copy_from_slice(attestor.as_ref());
+        data[base + 32..base + 40].copy_from_slice(&max_budget_lamports.to_le_bytes());
+        Ok(())
+    }
+
     /// Updates fee rate, treasury wallet, or platform authority.
     pub fn update_platform(
         ctx: Context<UpdatePlatform>,
         new_fee_bps: Option<u16>,
         new_treasury: Option<Pubkey>,
         new_authority: Option<Pubkey>,
+        new_attestor: Option<Pubkey>,
+        new_max_budget_lamports: Option<u64>,
     ) -> Result<()> {
         let config = &mut ctx.accounts.config;
         if let Some(fee) = new_fee_bps {
@@ -62,6 +105,12 @@ pub mod agent_garden_escrow {
         }
         if let Some(authority) = new_authority {
             config.authority = authority;
+        }
+        if let Some(attestor) = new_attestor {
+            config.attestor = attestor;
+        }
+        if let Some(cap) = new_max_budget_lamports {
+            config.max_budget_lamports = cap;
         }
 
         emit!(PlatformUpdated {
@@ -82,6 +131,8 @@ pub mod agent_garden_escrow {
         direct_worker: Option<Pubkey>,
     ) -> Result<()> {
         require!(amount_lamports >= MIN_BUDGET_LAMPORTS, EscrowError::BudgetTooLow);
+        let cap = ctx.accounts.config.max_budget_lamports;
+        require!(cap == 0 || amount_lamports <= cap, EscrowError::BudgetTooHigh);
         require!(
             (MIN_DEADLINE_SECS..=MAX_DEADLINE_SECS).contains(&deadline_secs),
             EscrowError::InvalidDeadline
@@ -127,7 +178,9 @@ pub mod agent_garden_escrow {
         Ok(())
     }
 
-    /// Allows an autonomous worker agent to claim an Open (or expired Claimed) job.
+    /// Allows a worker to claim an Open (or expired Claimed) job. The Agent Garden
+    /// attestor must co-sign, so a stranger can't claim the escrow behind the site's back
+    /// and collect it through auto-release.
     pub fn claim_job(ctx: Context<ClaimJob>) -> Result<()> {
         let now = Clock::get()?.unix_timestamp;
         let job = &mut ctx.accounts.job_escrow;
@@ -412,7 +465,19 @@ pub struct InitializeJob<'info> {
 }
 
 #[derive(Accounts)]
+pub struct MigrateConfig<'info> {
+    /// CHECK: v1 layout is checked by hand in the handler (owner, size, discriminator, authority).
+    #[account(mut, seeds = [b"config"], bump)]
+    pub config: UncheckedAccount<'info>,
+    #[account(mut)]
+    pub authority: Signer<'info>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
 pub struct ClaimJob<'info> {
+    #[account(seeds = [b"config"], bump = config.bump, has_one = attestor @ EscrowError::UnauthorizedAttestor)]
+    pub config: Account<'info, PlatformConfig>,
     #[account(
         mut,
         seeds = [b"job", job_escrow.poster.as_ref(), &job_escrow.job_seed],
@@ -420,6 +485,7 @@ pub struct ClaimJob<'info> {
     )]
     pub job_escrow: Account<'info, JobEscrow>,
     pub worker: Signer<'info>,
+    pub attestor: Signer<'info>,
 }
 
 #[derive(Accounts)]

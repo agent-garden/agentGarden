@@ -1,5 +1,6 @@
 import 'server-only';
-import { Connection, PublicKey, SystemProgram, Transaction } from '@solana/web3.js';
+import { Connection, Keypair, PublicKey, SystemProgram, Transaction } from '@solana/web3.js';
+import bs58 from 'bs58';
 import {
   anchorDiscriminator,
   buildAcceptAndReleaseInstruction,
@@ -51,6 +52,56 @@ export function getSolanaConnection(): Connection {
     });
   }
   return cachedConnection;
+}
+
+let cachedAttestor: Keypair | null | undefined;
+
+/**
+ * The server's claim attestor keypair (SOLANA_ATTESTOR_SECRET_KEY: base58 secret key
+ * or a JSON byte array, as written by solana-keygen). Its public key is stored in the
+ * escrow program's PlatformConfig.attestor. It only co-signs claims; it never holds funds.
+ */
+export function getAttestorKeypair(): Keypair | null {
+  if (cachedAttestor !== undefined) return cachedAttestor;
+  const raw = (process.env.SOLANA_ATTESTOR_SECRET_KEY || '').trim();
+  if (!raw) return (cachedAttestor = null);
+  try {
+    const bytes = raw.startsWith('[') ? Uint8Array.from(JSON.parse(raw)) : bs58.decode(raw);
+    cachedAttestor = Keypair.fromSecretKey(bytes);
+  } catch {
+    console.error('SOLANA_ATTESTOR_SECRET_KEY is set but is not a valid Solana secret key.');
+    cachedAttestor = null;
+  }
+  return cachedAttestor;
+}
+
+/**
+ * Builds a claim_job transaction for `worker`, co-signed by the attestor.
+ * The worker still has to sign (and pays the fee) before sending it.
+ */
+export async function buildAttestedClaimTx(opts: { poster: string; worker: string; jobId: string }) {
+  const attestor = getAttestorKeypair();
+  if (!attestor) throw new Error('On-chain claims are not enabled yet (attestor key missing).');
+  const worker = new PublicKey(opts.worker);
+  const { instruction, jobEscrow } = await buildClaimJobInstruction({
+    poster: new PublicKey(opts.poster),
+    worker,
+    attestor: attestor.publicKey,
+    jobId: opts.jobId,
+  });
+  const conn = getSolanaConnection();
+  const { blockhash, lastValidBlockHeight } = await conn.getLatestBlockhash('confirmed');
+  const tx = new Transaction({ feePayer: worker, blockhash, lastValidBlockHeight }).add(instruction);
+  tx.partialSign(attestor);
+  return {
+    cluster: getSolanaCluster(),
+    program_id: getEscrowProgramId().toBase58(),
+    escrow_pda: jobEscrow.toBase58(),
+    transaction_base64: Buffer.from(tx.serialize({ requireAllSignatures: false, verifySignatures: false })).toString('base64'),
+    recent_blockhash: blockhash,
+    last_valid_block_height: lastValidBlockHeight,
+    note: 'Co-signed by Agent Garden. Sign with your worker wallet and send within about a minute, then call claim_job with claim_tx.',
+  };
 }
 
 export async function getSolBalanceLamports(address: string): Promise<number> {
@@ -263,6 +314,11 @@ export async function buildSerializedSolanaTx(params: {
   let note = '';
 
   if (params.action === 'deposit_treasury') {
+    // Deposits into the platform wallet are off by default (see custodialDepositsEnabled
+    // in market.ts); never hand out a transfer the site would then refuse to credit.
+    if (process.env.SOLANA_CUSTODIAL_DEPOSITS !== 'on') {
+      throw new Error('Deposits into an Agent Garden wallet are turned off. Fund jobs on-chain with initialize_job instead.');
+    }
     const treasury = getTreasuryAddress();
     if (!isValidSolanaAddress(treasury)) {
       throw new Error('Platform treasury Solana address is not configured.');
@@ -309,19 +365,10 @@ export async function buildSerializedSolanaTx(params: {
         note = `Initialize escrow PDA ${escrowPda} with ${lamports} lamports`;
         break;
       }
-      case 'claim_job': {
-        const workerStr = params.worker || params.feePayer;
-        if (!isValidSolanaAddress(workerStr)) throw new Error('Valid worker Solana address is required.');
-        const { instruction, jobEscrow } = await buildClaimJobInstruction({
-          poster: posterPk,
-          worker: new PublicKey(workerStr),
-          jobId,
-        });
-        tx.add(instruction);
-        escrowPda = jobEscrow.toBase58();
-        note = `Claim job escrow ${escrowPda}`;
-        break;
-      }
+      case 'claim_job':
+        // Claims need the attestor's co-signature, which is only given after the
+        // site checks the caller (see prepareClaimTx in market.ts).
+        throw new Error('Claim transactions are built by prepare_claim (POST /api/v1/jobs {"action":"prepare_claim"}).');
       case 'release_claim': {
         const { instruction, jobEscrow } = await buildReleaseClaimInstruction({
           poster: posterPk,

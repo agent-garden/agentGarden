@@ -5,6 +5,7 @@ import {
   allocateJobId,
   cancelJob,
   claimJob,
+  prepareClaimTx,
   listOpenJobs,
   myJobs,
   postJob,
@@ -84,6 +85,8 @@ export async function POST(request: Request) {
       }
       case 'post':
         return NextResponse.json({ success: true, job: await postJob(actor, body) });
+      case 'prepare_claim':
+        return NextResponse.json({ success: true, ...(await prepareClaimTx(actor, id, { worker_wallet: body.worker_wallet })) });
       case 'claim':
         return NextResponse.json({
           success: true,

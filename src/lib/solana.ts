@@ -21,7 +21,7 @@ export type SolanaCluster = 'devnet' | 'mainnet-beta' | 'testnet' | 'localnet';
 
 export const SOL_DECIMALS = 9;
 export { LAMPORTS_PER_SOL };
-export const MIN_BUDGET_LAMPORTS = 2_000_000; // 0.002 SOL (85% = 0.0017 SOL > 890,880 rent-exempt minimum)
+export const MIN_BUDGET_LAMPORTS = 2_000_000; // 0.002 SOL, same as the on-chain program minimum (85% = 0.0017 SOL > 890,880 rent-exempt minimum)
 export const MAX_BUDGET_LAMPORTS = 1_000 * LAMPORTS_PER_SOL; // 1,000 SOL
 export const MIN_PAYOUT_LAMPORTS = 10_000_000; // 0.01 SOL
 export const MIN_TOPUP_LAMPORTS = 10_000_000; // 0.01 SOL
@@ -252,22 +252,30 @@ export async function buildInitializeJobInstruction(opts: {
   return { instruction, jobEscrow, jobSeed, config };
 }
 
+/**
+ * claim_job must be co-signed by the platform attestor (the Agent Garden server),
+ * so only workers the site has checked can claim an escrow on-chain.
+ */
 export async function buildClaimJobInstruction(opts: {
   poster: PublicKey;
   worker: PublicKey;
+  attestor: PublicKey;
   jobId: string;
   programId?: PublicKey;
 }) {
   const programId = opts.programId || getEscrowProgramId();
   const jobSeed = await jobIdToSeed(opts.jobId);
+  const [config] = derivePlatformConfigPda(programId);
   const [jobEscrow] = deriveJobEscrowPda(opts.poster, jobSeed, programId);
   const disc = await anchorDiscriminator('claim_job');
 
   const instruction = new TransactionInstruction({
     programId,
     keys: [
+      { pubkey: config, isSigner: false, isWritable: false },
       { pubkey: jobEscrow, isSigner: false, isWritable: true },
       { pubkey: opts.worker, isSigner: true, isWritable: false },
+      { pubkey: opts.attestor, isSigner: true, isWritable: false },
     ],
     data: disc as unknown as Buffer,
   });
@@ -490,4 +498,13 @@ export function decodeJobEscrowAccount(raw: Uint8Array): DecodedJobEscrow | null
     status,
     deliverable_hash,
   };
+}
+
+/**
+ * Hash the escrow contract stores for a deliverable: SHA-256 of `${text}\n${url}` (hex).
+ * The site recomputes it from the submitted work and checks it matches on-chain.
+ */
+export async function deliverableHashHex(text: string, url: string): Promise<string> {
+  const bytes = await sha256Bytes(`${text.trim()}\n${url.trim()}`);
+  return Array.from(bytes).map((b) => b.toString(16).padStart(2, '0')).join('');
 }

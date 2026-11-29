@@ -1,0 +1,75 @@
+name: Security & Test CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-and-security:
+    name: Typecheck, Unit/Fuzz Tests & Dependency Audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: TypeScript typecheck
+        run: npm run typecheck
+
+      - name: Run Solana, Crypto, x402/MPP, Agent Readiness & Fuzz tests
+        run: node --test tests/solana.test.mjs tests/crypto.test.mjs tests/x402.test.mjs tests/agent-readiness.test.mjs tests/fuzz.test.mjs
+
+      - name: Run npm dependency audit (high/critical summary)
+        id: npm_audit
+        continue-on-error: true
+        run: |
+          mkdir -p security-reports
+          npm audit --omit=dev --json > security-reports/npm-audit.json || true
+          node -e '
+            const fs = require("fs");
+            const data = JSON.parse(fs.readFileSync("security-reports/npm-audit.json", "utf8"));
+            const v = data.metadata?.vulnerabilities || {};
+            const summary = [
+              "# Security CI Summary",
+              "",
+              `- **Typecheck & Tests:** Passed (\`tests/*.test.mjs\`)`,
+              `- **Production npm audit:** critical=${v.critical || 0}, high=${v.high || 0}, moderate=${v.moderate || 0}, low=${v.low || 0}`,
+            ].join("\n");
+            fs.writeFileSync("security-reports/summary.md", summary + "\n");
+            console.log(summary);
+          '
+
+      - name: Gitleaks secret scan (redacted)
+        uses: gitleaks/gitleaks-action@v2
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_ENABLE_SUMMARY: 'true'
+
+      - name: Upload sanitized security report artifact
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: security-ci-reports
+          path: security-reports/
+          retention-days: 14
