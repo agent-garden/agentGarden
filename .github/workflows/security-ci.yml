@@ -33,7 +33,7 @@ jobs:
       - name: Install dependencies
         run: |
           npm ci
-          npm --prefix functions ci
+          if [ -f functions/package-lock.json ]; then npm --prefix functions ci; else npm --prefix functions install; fi
 
       - name: TypeScript typecheck
         run: npm run typecheck
