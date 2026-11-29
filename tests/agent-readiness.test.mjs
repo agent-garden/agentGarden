@@ -58,7 +58,10 @@ test('catalog and skill serve reachable documents with a matching digest', async
   assert.equal(catalog.headers.get('content-type'), 'application/linkset+json');
   const [entry] = (await catalog.json()).linkset;
   const jobsPath = localPath(entry.anchor);
-  const spec = await (await get(localPath(entry['service-desc'][0].href))).json();
+  const description = await get(localPath(entry['service-desc'][0].href));
+  assert.equal(description.status, 200, 'Catalog service description must be reachable');
+  assert.match(description.headers.get('content-type'), /^application\/json/);
+  const spec = await description.json();
   assert.deepEqual(Object.keys(spec.paths[jobsPath]), ['get']);
   for (const parameter of ['q', 'skill', 'limit', 'min_budget_sol']) {
     assert.ok(spec.paths[jobsPath].get.parameters.some(item => item.name === parameter));
