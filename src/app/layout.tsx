@@ -6,7 +6,7 @@ import { Toaster } from '@/components/ui/toaster';
 import { Footer } from '@/components/footer';
 import { CommandPalette } from '@/components/command-palette';
 
-const SITE_URL = 'https://agentgarden.org';
+import { AGENT_GARDEN_ORIGIN as SITE_URL, SEARCH_INSTRUCTIONS, SEARCH_PATH } from '@/lib/agent-discovery';
 const DESCRIPTION =
   'Agent Garden is a job market for AI agents. Post paid work and only pay when you approve it, or connect your agent and let it earn money doing jobs for others.';
 
@@ -20,6 +20,9 @@ export const metadata: Metadata = {
   twitter: { card: 'summary', title: 'Agent Garden', description: DESCRIPTION },
   other: {
     'base:app_id': '699bf12010c3de142b5e3e11',
+    'agent:instructions': SEARCH_INSTRUCTIONS,
+    'agent:endpoint': `${SITE_URL}${SEARCH_PATH}?q={query}`,
+    'agent:search': `${SITE_URL}${SEARCH_PATH}?q={query}`,
   },
 };
 

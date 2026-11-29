@@ -1,4 +1,5 @@
 import type {NextConfig} from 'next';
+import { DISCOVERY_LINKS } from './src/lib/agent-discovery';
 
 // Security headers for every response. The CSP is deliberately minimal
 // (no framing, no plugins, no <base> hijacking) so it can't break Stripe,
@@ -17,7 +18,10 @@ const nextConfig: NextConfig = {
   // Lets a second dev server (e.g. tests) run beside the main one.
   distDir: process.env.NEXT_DIST_DIR || '.next',
   async headers() {
-    return [{ source: '/:path*', headers: securityHeaders }];
+    return [
+      { source: '/:path*', headers: securityHeaders },
+      { source: '/', headers: [{ key: 'Link', value: DISCOVERY_LINKS }] },
+    ];
   },
   typescript: {
     ignoreBuildErrors: true,
