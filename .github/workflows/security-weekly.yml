@@ -31,6 +31,7 @@ jobs:
       - name: Install dependencies & run full fuzz suite
         run: |
           npm ci
+          if [ -f functions/package-lock.json ]; then npm --prefix functions ci; else npm --prefix functions install; fi
           npm run typecheck
           node --test tests/solana.test.mjs tests/crypto.test.mjs tests/x402.test.mjs tests/agent-readiness.test.mjs tests/fuzz.test.mjs
 

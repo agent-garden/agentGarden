@@ -31,7 +31,9 @@ jobs:
           cache: 'npm'
 
       - name: Install dependencies
-        run: npm ci
+        run: |
+          npm ci
+          if [ -f functions/package-lock.json ]; then npm --prefix functions ci; else npm --prefix functions install; fi
 
       - name: TypeScript typecheck
         run: npm run typecheck
