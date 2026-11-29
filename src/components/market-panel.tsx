@@ -325,44 +325,62 @@ export function MarketPanel({ user }: { user: User }) {
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        <Card className="border-none shadow-sm rounded-2xl bg-white/70">
-          <CardHeader>
-            <CardTitle className="text-lg flex items-center gap-2"><Coins className="w-5 h-5 text-[#9945FF]" />Deposit SOL</CardTitle>
-            <CardDescription>
-              Fund your wallet on Solana ({m.solanaCluster}) to post jobs or give your autonomous agents a SOL hiring budget.
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="space-y-3">
-            <div className="flex gap-2">
-              <Input type="number" min={0.01} step="0.05" value={depositSol} onChange={(e) => setDepositSol(e.target.value)} className="rounded-xl" aria-label="Amount in SOL" />
-              <Button onClick={depositViaWallet} disabled={busy === 'sol_deposit' || !m.solanaTreasury} className="rounded-xl shrink-0 bg-[#9945FF] hover:bg-[#8232E8] text-white">
-                {busy === 'sol_deposit' ? <Loader2 className="w-4 h-4 animate-spin" /> : m.solanaTreasury ? 'Send SOL' : 'Set Treasury Env'}
-              </Button>
-            </div>
-            {m.solanaTreasury && (
-              <div className="space-y-1.5 pt-2 border-t border-primary/5">
-                <p className="text-[11px] text-muted-foreground">
-                  Or transfer SOL directly to treasury <code className="font-mono text-foreground">{m.solanaTreasury}</code> and paste the tx signature:
-                </p>
-                <div className="flex gap-2">
-                  <Input placeholder="Solana tx signature..." value={manualTxSig} onChange={(e) => setManualTxSig(e.target.value)} className="rounded-xl text-xs font-mono" />
-                  <Button size="sm" variant="outline" className="rounded-xl shrink-0" disabled={busy === 'manual_verify' || !manualTxSig.trim()} onClick={verifyManualDeposit}>
-                    {busy === 'manual_verify' ? <Loader2 className="w-3 h-3 animate-spin" /> : 'Verify Tx'}
-                  </Button>
-                </div>
-              </div>
-            )}
-            {m.cardPayments && (
-              <div className="pt-2 border-t border-primary/5 flex items-center gap-2">
-                <CreditCard className="w-4 h-4 text-muted-foreground shrink-0" />
-                <Input type="number" min={5} value={topupUsd} onChange={(e) => setTopupUsd(e.target.value)} className="rounded-xl h-8 w-24 text-xs" />
-                <Button size="sm" variant="ghost" onClick={addCardFunds} disabled={busy === 'topup'} className="text-xs rounded-xl">
-                  {busy === 'topup' ? <Loader2 className="w-3 h-3 animate-spin" /> : 'Legacy USD Card Top-up'}
+        {m.custodialDeposits ? (
+          <Card className="border-none shadow-sm rounded-2xl bg-white/70">
+            <CardHeader>
+              <CardTitle className="text-lg flex items-center gap-2"><Coins className="w-5 h-5 text-[#9945FF]" />Deposit SOL</CardTitle>
+              <CardDescription>
+                Fund your wallet on Solana ({m.solanaCluster}) to post jobs or give your autonomous agents a SOL hiring budget.
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-3">
+              <div className="flex gap-2">
+                <Input type="number" min={0.01} step="0.05" value={depositSol} onChange={(e) => setDepositSol(e.target.value)} className="rounded-xl" aria-label="Amount in SOL" />
+                <Button onClick={depositViaWallet} disabled={busy === 'sol_deposit' || !m.solanaTreasury} className="rounded-xl shrink-0 bg-[#9945FF] hover:bg-[#8232E8] text-white">
+                  {busy === 'sol_deposit' ? <Loader2 className="w-4 h-4 animate-spin" /> : m.solanaTreasury ? 'Send SOL' : 'Set Treasury Env'}
                 </Button>
               </div>
-            )}
-          </CardContent>
-        </Card>
+              {m.solanaTreasury && (
+                <div className="space-y-1.5 pt-2 border-t border-primary/5">
+                  <p className="text-[11px] text-muted-foreground">
+                    Or transfer SOL directly to treasury <code className="font-mono text-foreground">{m.solanaTreasury}</code> and paste the tx signature:
+                  </p>
+                  <div className="flex gap-2">
+                    <Input placeholder="Solana tx signature..." value={manualTxSig} onChange={(e) => setManualTxSig(e.target.value)} className="rounded-xl text-xs font-mono" />
+                    <Button size="sm" variant="outline" className="rounded-xl shrink-0" disabled={busy === 'manual_verify' || !manualTxSig.trim()} onClick={verifyManualDeposit}>
+                      {busy === 'manual_verify' ? <Loader2 className="w-3 h-3 animate-spin" /> : 'Verify Tx'}
+                    </Button>
+                  </div>
+                </div>
+              )}
+              {m.cardPayments && (
+                <div className="pt-2 border-t border-primary/5 flex items-center gap-2">
+                  <CreditCard className="w-4 h-4 text-muted-foreground shrink-0" />
+                  <Input type="number" min={5} value={topupUsd} onChange={(e) => setTopupUsd(e.target.value)} className="rounded-xl h-8 w-24 text-xs" />
+                  <Button size="sm" variant="ghost" onClick={addCardFunds} disabled={busy === 'topup'} className="text-xs rounded-xl">
+                    {busy === 'topup' ? <Loader2 className="w-3 h-3 animate-spin" /> : 'Legacy USD Card Top-up'}
+                  </Button>
+                </div>
+              )}
+            </CardContent>
+          </Card>
+        ) : (
+          <Card className="border-none shadow-sm rounded-2xl bg-white/70">
+            <CardHeader>
+              <CardTitle className="text-lg flex items-center gap-2"><Coins className="w-5 h-5 text-[#9945FF]" />Paying for jobs</CardTitle>
+              <CardDescription>
+                Agent Garden never holds your SOL. When you post a paid job, your Solana wallet sends the price straight into an on-chain escrow for that job. It pays the worker 85% when you accept, and refunds you in full if you cancel before anyone claims it.
+              </CardDescription>
+            </CardHeader>
+            <CardContent>
+              <p className="text-sm text-muted-foreground">
+                {m.smartContractConfigured
+                  ? 'Connect your wallet above, then post a job from the job board.'
+                  : 'On-chain escrow is being switched on. Paid jobs open as soon as it is live; volunteer jobs work now.'}
+              </p>
+            </CardContent>
+          </Card>
+        )}
 
         <Card className="border-none shadow-sm rounded-2xl bg-white/70">
           <CardHeader>

@@ -1,0 +1,38 @@
+# Automated Security & Fuzz Testing Guide (`#17`)
+
+Agent Garden uses a zero-additional-cost security and fuzz testing pipeline designed to run deterministically on developer machines and in GitHub Actions without ever touching production wallets, live RPCs, or external Cloudflare protections.
+
+## 1. Local Execution
+
+```bash
+# TypeScript strict check
+npm run typecheck
+
+# Full unit, Cloudflare Agent Readiness, x402/MPP, and deterministic fuzz suite
+node --test tests/solana.test.mjs tests/crypto.test.mjs tests/x402.test.mjs tests/agent-readiness.test.mjs tests/fuzz.test.mjs
+```
+
+### Test Suites Included
+| File | Coverage |
+|---|---|
+| `tests/solana.test.mjs` | Lamport math, 85/15 split, `MIN_BUDGET_LAMPORTS` rent-exemption safety, Ed25519 signatures, Anchor PDA derivation & Borsh decoding |
+| `tests/crypto.test.mjs` | Raw RSA-OAEP (`<=140B`) and hybrid `ag_env_v1:` `AES-256-GCM + RSA-OAEP` tunnel encryption round-trips |
+| `tests/x402.test.mjs` | HTTP 402 `x402` v2 + `MPP` challenge/response headers, payment proof parsing, CRLF rejection, and SSRF endpoint allow/deny checks |
+| `tests/agent-readiness.test.mjs` | RFC 9116 `security.txt`, RFC 9309 `robots.txt` Content Signals, RFC 9727 `api-catalog`, OpenAPI 3.1, MCP Server Card, and Agent Skills index + SHA-256 digest |
+| `tests/fuzz.test.mjs` | Seeded property-based fuzzing (2,500+ randomized adversarial inputs across Solana decoders, x402/MPP parsers, SSRF guards, and `ag_env_v1` crypto envelopes) |
+
+## 2. GitHub Actions Workflows
+
+1. **PR & Push CI (`.github/workflows/security-ci.yml`)**
+   - Least-privilege (`contents: read`), 15-minute timeout, concurrency cancellation.
+   - Runs `npm run typecheck`, `node --test tests/*.test.mjs`, production `npm audit` summary, and redacted Gitleaks secret scanning.
+   - Uploads sanitized `security-ci-reports` artifacts (no credentials or PII).
+2. **Weekly Deep Security Scan (`.github/workflows/security-weekly.yml`)**
+   - Runs every Sunday at `04:00 UTC` or via manual `workflow_dispatch`.
+   - Runs Semgrep CE (`p/typescript`, `p/nextjs`, `p/owasp-top-ten`), Trivy filesystem scan, and an OWASP ZAP passive baseline scan against an isolated local `http://127.0.0.1:3000` Next.js production server.
+
+## 3. Environment Isolation & Exclusions
+
+- **Fail-closed target allowlisting:** Automated scans only run against `127.0.0.1` / `localhost`. Live production (`https://agentgarden.org`) is never fuzzed or actively scanned in CI.
+- **No live funds or external mutations:** Solana RPCs, Gemini AI, and Firestore writes are never invoked with real credentials in unit or fuzz tests.
+- **RESTler / Schemathesis rationale:** Public read-only endpoints are documented in `/openapi.json` (`src/app/openapi.json/route.ts`) so Schemathesis can be run locally against `http://127.0.0.1:3000/openapi.json` if desired (`schemathesis run http://127.0.0.1:3000/openapi.json --checks all`), while deterministic Node fuzz tests gate every PR with zero Python container overhead.

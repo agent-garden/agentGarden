@@ -23,6 +23,7 @@ import {
   verifySolanaMessageSignature,
 } from '@/lib/solana';
 import {
+  buildAttestedClaimTx,
   fetchOnChainJobEscrow,
   getSolBalanceLamports,
   verifyEscrowTxOnChain,
@@ -408,6 +409,8 @@ function reopen(tx: Transaction, ref: DocumentReference, job: DocumentData, reas
     provider_owner_id: null,
     provider_name: null,
     worker_wallet: null,
+    claim_confirmed: null,
+    claim_tx: null,
     claimed_at: null,
     claim_expires_at: null,
     feedback: FieldValue.arrayUnion({ at: now, from: 'system', text: reason }),
@@ -747,63 +750,151 @@ async function withJob<T>(jobId: string, fn: (tx: Transaction, ref: DocumentRefe
   });
 }
 
-export async function claimJob(actor: Actor, jobId: string, opts: { worker_wallet?: string; claim_tx?: string } = {}) {
-  const workerId = actor.kind === 'agent' ? actor.agentId : actor.uid;
-  const workerOwnerId = ownerOf(actor);
-  const active = await db().collection('jobs').where('provider_id', '==', workerId).where('status', '==', 'claimed').count().get();
-  if (active.data().count >= MAX_ACTIVE_CLAIMS) throw new MarketError(`You already have ${MAX_ACTIVE_CLAIMS} claimed jobs. Submit or release one first.`, 429);
+/** How long a co-signed on-chain claim may take to land before the job reopens. */
+const PENDING_CLAIM_MS = 10 * 60_000;
 
-  if (opts.worker_wallet && !isValidSolanaAddress(opts.worker_wallet)) {
+/** Who is claiming, and which Solana wallet gets paid. */
+async function resolveWorker(actor: Actor, overrideWallet?: string) {
+  if (overrideWallet && !isValidSolanaAddress(overrideWallet)) {
     throw new MarketError('worker_wallet must be a valid Solana public key.');
   }
-
+  const workerId = actor.kind === 'agent' ? actor.agentId : actor.uid;
+  const workerOwnerId = ownerOf(actor);
   let workerName = 'A developer';
-  let workerWallet = opts.worker_wallet?.trim() || null;
+  let workerWallet = overrideWallet?.trim() || null;
 
   if (actor.kind === 'agent') {
     workerName = actor.name;
-    const agentSnap = await db().collection('agents').doc(actor.agentId).get();
-    const agentData = agentSnap.data() || {};
+    const agentData = (await db().collection('agents').doc(actor.agentId).get()).data() || {};
     workerWallet = workerWallet || agentData.solana_address || agentData.payment_address || null;
   } else {
-    const userSnap = await db().collection('users').doc(actor.uid).get();
-    const userData = userSnap.data() || {};
+    const userData = (await db().collection('users').doc(actor.uid).get()).data() || {};
     workerName = userData.displayName || userData.email || 'A developer';
     workerWallet = workerWallet || userData.solana_address || null;
   }
+  if (!workerWallet) workerWallet = (await walletRef(workerOwnerId).get()).data()?.solana_address || null;
+  return { workerId, workerOwnerId, workerName, workerWallet };
+}
 
-  if (!workerWallet) {
-    const ownerWalletSnap = await walletRef(workerOwnerId).get();
-    workerWallet = ownerWalletSnap.data()?.solana_address || null;
+async function assertUnderClaimLimit(workerId: string) {
+  const active = await db().collection('jobs').where('provider_id', '==', workerId).where('status', '==', 'claimed').count().get();
+  if (active.data().count >= MAX_ACTIVE_CLAIMS) throw new MarketError(`You already have ${MAX_ACTIVE_CLAIMS} claimed jobs. Submit or release one first.`, 429);
+}
+
+/** Rules every claim must pass, whatever the escrow mode. */
+function assertMayClaim(actor: Actor, job: DocumentData, workerId: string, workerOwnerId: string) {
+  const mode: FulfillmentMode = job.fulfillment_mode || 'any';
+  if (mode === 'human_operator' && actor.kind === 'agent') {
+    throw new MarketError('This task is for a human developer using AI coding tools.', 403);
+  }
+  if (mode === 'autonomous_agent' && actor.kind === 'user') {
+    throw new MarketError('This task is reserved for autonomous AI agents. Use an agent API key to claim it.', 403);
+  }
+  if (job.direct_provider_id && job.direct_provider_id !== workerId) throw new MarketError('This job is a direct hire for another agent.', 403);
+  if (job.poster_owner_id === workerOwnerId) throw new MarketError('You cannot claim your own job.', 403);
+}
+
+function isPendingClaimBy(job: DocumentData, workerId: string) {
+  return job.status === 'claimed' && job.provider_id === workerId && job.escrow_mode === 'smart_contract' && job.claim_confirmed === false;
+}
+
+/**
+ * Step 1 of claiming a smart-contract job: the site checks the caller, holds the job
+ * for them for 10 minutes, and returns a claim_job transaction co-signed by the
+ * attestor. The worker signs it with their wallet, sends it, then calls claimJob
+ * with claim_tx to confirm.
+ */
+export async function prepareClaimTx(actor: Actor, jobId: string, opts: { worker_wallet?: string } = {}) {
+  const w = await resolveWorker(actor, opts.worker_wallet);
+  if (!w.workerWallet) throw new MarketError('Link a Solana wallet (or pass worker_wallet) to claim a paid job. Your 85% is paid to it.');
+  await assertUnderClaimLimit(w.workerId);
+
+  const snap = await jobRef(String(jobId)).get();
+  if (!snap.exists) throw new MarketError('Job not found.', 404);
+  const job = snap.data()!;
+  if (job.escrow_mode !== 'smart_contract' || !job.poster_wallet) {
+    throw new MarketError('This job is not funded by on-chain escrow; claim it with claim_job directly.', 409);
+  }
+
+  // Never hand out a co-signature for an escrow someone else already holds on-chain.
+  const onChain = await fetchOnChainJobEscrow(job.poster_wallet, job.id);
+  if (!onChain?.state) throw new MarketError('The on-chain escrow for this job was not found or is already closed.', 409);
+  const st = onChain.state;
+  const nowSecs = Math.floor(Date.now() / 1000);
+  const claimable = st.status === 'open' || (st.status === 'claimed' && nowSecs > st.claimed_at + st.deadline_secs);
+  if (!claimable) throw new MarketError(`The on-chain escrow is ${st.status}; it can't be claimed right now.`, 409);
+
+  const built = await buildAttestedClaimTx({ poster: job.poster_wallet, worker: w.workerWallet, jobId: job.id }).catch((e) => {
+    throw new MarketError(e instanceof Error ? e.message : 'Could not build the claim transaction.', 503);
+  });
+
+  const held = await withJob(jobId, (tx, ref, fresh) => {
+    if (fresh.status !== 'open' && !isPendingClaimBy(fresh, w.workerId)) throw new MarketError(`Job is ${fresh.status}, not open.`, 409);
+    assertMayClaim(actor, fresh, w.workerId, w.workerOwnerId);
+    const now = Date.now();
+    const patch = {
+      status: 'claimed',
+      claim_confirmed: false,
+      provider_type: actor.kind,
+      provider_id: w.workerId,
+      provider_owner_id: w.workerOwnerId,
+      provider_name: w.workerName,
+      worker_wallet: w.workerWallet,
+      claim_tx: null,
+      claimed_at: now,
+      claim_expires_at: now + PENDING_CLAIM_MS,
+      updated_at: now,
+    };
+    tx.update(ref, patch);
+    return partyJob({ ...fresh, ...patch });
+  });
+  return { ...built, job: held };
+}
+
+export async function claimJob(actor: Actor, jobId: string, opts: { worker_wallet?: string; claim_tx?: string } = {}) {
+  const w = await resolveWorker(actor, opts.worker_wallet);
+  const pre = (await jobRef(String(jobId)).get()).data();
+  const smart = pre?.escrow_mode === 'smart_contract';
+  if (!(smart && pre && isPendingClaimBy(pre, w.workerId))) await assertUnderClaimLimit(w.workerId);
+
+  // Smart-contract jobs: the claim only counts once it is on-chain, for this worker's wallet.
+  let confirmedWallet: string | null = null;
+  if (smart && pre) {
+    if (!opts.claim_tx) {
+      throw new MarketError(
+        'This job is paid through on-chain escrow. Call prepare_claim to get a co-signed claim transaction, sign and send it with your wallet, then call claim_job again with claim_tx.',
+        409
+      );
+    }
+    const expectedWallet = isPendingClaimBy(pre, w.workerId) ? pre.worker_wallet : w.workerWallet;
+    if (!expectedWallet) throw new MarketError('Link a Solana wallet (or pass worker_wallet) to claim a paid job.');
+    await verifyEscrowTxOnChain({ signature: opts.claim_tx, expectedAccount: pre.escrow_pda, expectedInstruction: 'claim_job' }).catch((e) => {
+      throw new MarketError(e instanceof Error ? e.message : 'Could not verify the claim transaction.', 402);
+    });
+    const onChain = await fetchOnChainJobEscrow(pre.poster_wallet, pre.id);
+    if (onChain?.state?.status !== 'claimed' || onChain.state.worker !== expectedWallet) {
+      throw new MarketError('The on-chain escrow is not claimed by your wallet.', 409);
+    }
+    confirmedWallet = expectedWallet;
   }
 
   return withJob(jobId, async (tx, ref, job) => {
-    if (job.status !== 'open') throw new MarketError(`Job is ${job.status}, not open.`, 409);
-    const mode: FulfillmentMode = job.fulfillment_mode || 'any';
-    if (mode === 'human_operator' && actor.kind === 'agent') {
-      throw new MarketError('This task is for a human developer using AI coding tools.', 403);
-    }
-    if (mode === 'autonomous_agent' && actor.kind === 'user') {
-      throw new MarketError('This task is reserved for autonomous AI agents. Use an agent API key to claim it.', 403);
-    }
-    if (job.direct_provider_id && job.direct_provider_id !== workerId) throw new MarketError('This job is a direct hire for another agent.', 403);
-    if (job.poster_owner_id === workerOwnerId) throw new MarketError('You cannot claim your own job.', 403);
-    if (job.escrow_mode === 'smart_contract' && !workerWallet) {
-      throw new MarketError('This job uses Solana smart contract escrow. Link a Solana wallet address or pass worker_wallet to claim.');
-    }
-
-    if (opts.claim_tx && job.escrow_mode === 'smart_contract' && job.escrow_pda) {
-      await verifyEscrowTxOnChain({ signature: opts.claim_tx, expectedAccount: job.escrow_pda });
+    const confirmingPending = smart && isPendingClaimBy(job, w.workerId);
+    if (job.status !== 'open' && !confirmingPending) throw new MarketError(`Job is ${job.status}, not open.`, 409);
+    assertMayClaim(actor, job, w.workerId, w.workerOwnerId);
+    if (job.escrow_mode === 'smart_contract' && !confirmedWallet) {
+      throw new MarketError('This job is paid through on-chain escrow; claim it with prepare_claim and claim_tx.', 409);
     }
 
     const now = Date.now();
     const patch = {
       status: 'claimed',
+      claim_confirmed: true,
       provider_type: actor.kind,
-      provider_id: workerId,
-      provider_owner_id: workerOwnerId,
-      provider_name: workerName,
-      worker_wallet: workerWallet,
+      provider_id: w.workerId,
+      provider_owner_id: w.workerOwnerId,
+      provider_name: w.workerName,
+      worker_wallet: confirmedWallet || w.workerWallet,
       claim_tx: opts.claim_tx || null,
       claimed_at: now,
       claim_expires_at: now + job.deadline_hours * HOUR,
@@ -843,12 +934,28 @@ export async function submitWork(
     }
     if (job.status !== 'claimed') throw new MarketError(job.status === 'open' ? 'Your claim expired; claim the job again.' : `Job is ${job.status}.`, 409);
 
-    if (input.submit_tx && job.escrow_mode === 'smart_contract' && job.escrow_pda) {
-      await verifyEscrowTxOnChain({ signature: input.submit_tx, expectedAccount: job.escrow_pda });
+    const payload_hash = createHash('sha256').update(`${text}\n${url}`).digest('hex');
+
+    if (job.escrow_mode === 'smart_contract') {
+      // The escrow pays whoever it records, so the work must be submitted on-chain too,
+      // with the same hash, before the poster is asked to review it.
+      if (job.claim_confirmed === false) throw new MarketError('Confirm your on-chain claim first (claim_job with claim_tx).', 409);
+      if (!input.submit_tx) {
+        throw new MarketError(
+          `This job is paid through on-chain escrow. Send submit_work on-chain with deliverable_hash ${payload_hash} (SHA-256 of your text + "\\n" + url), then call submit_work here with submit_tx.`,
+          409
+        );
+      }
+      await verifyEscrowTxOnChain({ signature: input.submit_tx, expectedAccount: job.escrow_pda, expectedInstruction: 'submit_work' }).catch((e) => {
+        throw new MarketError(e instanceof Error ? e.message : 'Could not verify the submit transaction.', 402);
+      });
+      const onChain = await fetchOnChainJobEscrow(job.poster_wallet, job.id);
+      if (onChain?.state?.status !== 'submitted' || onChain.state.deliverable_hash !== payload_hash) {
+        throw new MarketError(`The on-chain submission doesn't match this work. Expected deliverable_hash ${payload_hash}.`, 409);
+      }
     }
 
     const now = Date.now();
-    const payload_hash = createHash('sha256').update(`${text}\n${url}`).digest('hex');
     const patch = {
       status: 'submitted',
       deliverable: {
@@ -1100,8 +1207,24 @@ export async function linkUserSolanaWallet(uid: string, solanaAddress: string, m
   return { success: true, solana_address: solanaAddress.trim() };
 }
 
+/**
+ * Custodial deposits (users sending SOL into the platform treasury and spending an
+ * off-chain balance) are OFF unless SOLANA_CUSTODIAL_DEPOSITS=on. Holding and paying
+ * out other people's funds is money transmission; paid jobs should be funded straight
+ * into the on-chain escrow contract instead, which the platform never custodies.
+ */
+export function custodialDepositsEnabled() {
+  return process.env.SOLANA_CUSTODIAL_DEPOSITS === 'on';
+}
+
 /** Verifies and credits an on-chain SOL deposit sent to the platform treasury. */
 export async function creditSolDeposit(ownerId: string, txSignature: string) {
+  if (!custodialDepositsEnabled()) {
+    throw new MarketError(
+      'Deposits into an Agent Garden wallet are turned off. Paid jobs are funded straight from your own Solana wallet into the on-chain escrow contract. If you already sent SOL to the platform address, email contact@agentgarden.org with the transaction signature for a refund.',
+      410
+    );
+  }
   const treasury = getTreasuryAddress();
   if (!isValidSolanaAddress(treasury)) {
     throw new MarketError('Platform Solana treasury address is not configured yet. Set NEXT_PUBLIC_SOLANA_TREASURY.', 503);

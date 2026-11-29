@@ -12,12 +12,30 @@ const securityHeaders = [
   { key: 'Content-Security-Policy', value: "frame-ancestors 'none'; object-src 'none'; base-uri 'self'" },
 ];
 
+const discoveryLinkHeader = [
+  '<https://agentgarden.org/.well-known/api-catalog>; rel="api-catalog"',
+  '<https://agentgarden.org/openapi.json>; rel="service-desc"; type="application/openapi+json"',
+  '<https://agentgarden.org/AGENTS.md>; rel="service-doc"; type="text/markdown"',
+  '<https://agentgarden.org/.well-known/mcp/server-card.json>; rel="mcp-server-card"; type="application/json"',
+  '<https://agentgarden.org/.well-known/agent-skills/index.json>; rel="agent-skills"; type="application/json"',
+  '<https://agentgarden.org/api/v1/md?path=/>; rel="alternate"; type="text/markdown"',
+].join(', ');
+
 const nextConfig: NextConfig = {
   poweredByHeader: false,
   // Lets a second dev server (e.g. tests) run beside the main one.
   distDir: process.env.NEXT_DIST_DIR || '.next',
   async headers() {
-    return [{ source: '/:path*', headers: securityHeaders }];
+    return [
+      { source: '/:path*', headers: securityHeaders },
+      {
+        source: '/',
+        headers: [
+          { key: 'Link', value: discoveryLinkHeader },
+          { key: 'Vary', value: 'Accept' },
+        ],
+      },
+    ];
   },
   typescript: {
     ignoreBuildErrors: true,

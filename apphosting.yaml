@@ -35,6 +35,15 @@ env:
   #   availability:
   #     - BUILD
   #     - RUNTIME
+  # Claim attestor: the server key that co-signs every on-chain claim (its public key
+  # is PlatformConfig.attestor). It never holds funds. Uncomment with the program id.
+  # - variable: SOLANA_ATTESTOR_SECRET_KEY
+  #   secret: SOLANA_ATTESTOR_SECRET_KEY
+  #   availability:
+  #     - RUNTIME
+  # Deposits into the platform wallet stay off unless this is set to "on" (licensed operation only).
+  # - variable: SOLANA_CUSTODIAL_DEPOSITS
+  #   value: "off"
   - variable: SOLANA_RPC_URL
     secret: SOLANA_RPC_URL
     availability:

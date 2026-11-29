@@ -1,0 +1,110 @@
+name: Weekly Deep Security & Localhost ZAP Scan
+
+on:
+  schedule:
+    - cron: '0 4 * * 0' # Weekly Sunday 04:00 UTC (zero paid subscriptions)
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  security-events: write
+
+concurrency:
+  group: security-weekly
+  cancel-in-progress: true
+
+jobs:
+  sast-and-trivy:
+    name: Semgrep CE & Trivy Filesystem Scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies & run full fuzz suite
+        run: |
+          npm ci
+          npm run typecheck
+          node --test tests/solana.test.mjs tests/crypto.test.mjs tests/x402.test.mjs tests/agent-readiness.test.mjs tests/fuzz.test.mjs
+
+      - name: Semgrep CE static analysis (SARIF)
+        uses: returntocorp/semgrep-action@v1
+        continue-on-error: true
+        with:
+          config: >-
+            p/typescript
+            p/nextjs
+            p/owasp-top-ten
+          generateSarif: '1'
+
+      - name: Trivy vulnerability & misconfiguration scan
+        uses: aquasecurity/trivy-action@0.28.0
+        continue-on-error: true
+        with:
+          scan-type: 'fs'
+          scan-ref: '.'
+          format: 'sarif'
+          output: 'trivy-results.sarif'
+          severity: 'HIGH,CRITICAL'
+
+      - name: Upload SARIF reports
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: weekly-sast-trivy-reports
+          path: |
+            semgrep.sarif
+            trivy-results.sarif
+          retention-days: 30
+
+  zap-localhost-baseline:
+    name: OWASP ZAP Passive Baseline (Localhost Only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Build and boot isolated localhost production server
+        run: |
+          npm ci
+          NODE_ENV=production NEXT_PUBLIC_SITE_URL=http://127.0.0.1:3000 npm run build
+          nohup npx next start -H 127.0.0.1 -p 3000 > /tmp/next-local.log 2>&1 &
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:3000/.well-known/security.txt >/dev/null 2>&1; then
+              echo "Localhost server ready."
+              exit 0
+            fi
+            sleep 2
+          done
+          cat /tmp/next-local.log
+          exit 1
+
+      - name: Verify strict localhost target allowlist (fail closed)
+        run: |
+          TARGET="http://127.0.0.1:3000"
+          case "$TARGET" in
+            http://127.0.0.1:*|http://localhost:*) echo "Allowlisted local target: $TARGET" ;;
+            *) echo "Refusing to scan non-localhost target: $TARGET" >&2; exit 1 ;;
+          esac
+
+      - name: Run OWASP ZAP passive baseline scan against 127.0.0.1:3000
+        uses: zaproxy/action-baseline@v0.14.0
+        continue-on-error: true
+        with:
+          target: 'http://127.0.0.1:3000'
+          allow_issue_writing: false
+          artifact_name: 'zap-localhost-baseline-report'

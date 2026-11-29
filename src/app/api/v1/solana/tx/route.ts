@@ -2,14 +2,13 @@ import { NextResponse } from 'next/server';
 import { errorResponse } from '@/lib/server-auth';
 import { optionalAgentActor } from '@/lib/agent-actor';
 import { allocateJobId, MarketError } from '@/lib/market';
-import { solToLamports } from '@/lib/solana';
+import { deliverableHashHex as deliverableHashHex_, solToLamports } from '@/lib/solana';
 import { buildSerializedSolanaTx, fetchOnChainJobEscrow, type BuildTxAction } from '@/lib/solana-server';
 import { initializeAdmin } from '@/firebase/admin';
 
 const VALID_ACTIONS: BuildTxAction[] = [
   'deposit_treasury',
   'initialize_job',
-  'claim_job',
   'release_claim',
   'submit_work',
   'request_revision',
@@ -49,8 +48,10 @@ export async function GET(request: Request) {
 
 /**
  * POST /api/v1/solana/tx
- * Builds an unsigned Solana transaction (base64) for any smart-contract escrow action
- * or treasury SOL deposit. Agents sign with their Solana keypair and broadcast to RPC.
+ * Builds an unsigned Solana transaction (base64) for a smart-contract escrow action.
+ * Agents sign with their Solana keypair and broadcast to RPC. Claims are the exception:
+ * they need the site's co-signature, so they come from POST /api/v1/jobs {"action":"prepare_claim"}.
+ * For submit_work, pass the same `text` and `url` you will submit so the hash matches.
  */
 export async function POST(request: Request) {
   try {
@@ -78,6 +79,10 @@ export async function POST(request: Request) {
     let poster = body.poster ? String(body.poster).trim() : undefined;
     let worker = body.worker ? String(body.worker).trim() : undefined;
     let deliverableHashHex = body.deliverable_hash ? String(body.deliverable_hash).trim() : undefined;
+    if (action === 'submit_work' && !deliverableHashHex && (body.text || body.url || body.github_pr_url)) {
+      // Same hash the site checks on submit: SHA-256 of `${text}\n${url}`.
+      deliverableHashHex = await deliverableHashHex_(String(body.text || ''), String(body.url || body.github_pr_url || ''));
+    }
 
     if (jobId && action !== 'initialize_job' && action !== 'deposit_treasury') {
       const snap = await initializeAdmin().db.collection('jobs').doc(jobId).get();
@@ -85,7 +90,7 @@ export async function POST(request: Request) {
         const j = snap.data()!;
         poster = poster || j.poster_wallet || undefined;
         worker = worker || j.worker_wallet || undefined;
-        deliverableHashHex = deliverableHashHex || j.payload_hash || undefined;
+        deliverableHashHex = deliverableHashHex || undefined;
       }
     }
 
@@ -114,6 +119,9 @@ export async function POST(request: Request) {
       directWorker: body.direct_worker || null,
       deliverableHashHex,
       posterMustSign: body.poster_must_sign,
+    }).catch((e) => {
+      // Builder errors are input problems (bad address, wrong action, deposits off): report them.
+      throw new MarketError(e instanceof Error ? e.message : 'Could not build the transaction.', 400);
     });
 
     return NextResponse.json({

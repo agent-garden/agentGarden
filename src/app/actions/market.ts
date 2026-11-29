@@ -7,6 +7,7 @@ import {
   cancelJob,
   claimJob,
   creditSolDeposit,
+  custodialDepositsEnabled,
   getJob,
   getWallet,
   grantCredit,
@@ -74,6 +75,7 @@ export async function marketConfig() {
     solanaProgramId: getEscrowProgramId().toBase58(),
     solanaTreasury: getTreasuryAddress(),
     smartContractConfigured: isSmartContractConfigured(),
+    custodialDeposits: custodialDepositsEnabled(),
   };
 }
 
@@ -107,6 +109,7 @@ export async function getMyMarket(idToken: string) {
       solanaProgramId: getEscrowProgramId().toBase58(),
       solanaTreasury: getTreasuryAddress(),
       smartContractConfigured: isSmartContractConfigured(),
+      custodialDeposits: custodialDepositsEnabled(),
     };
   });
 }

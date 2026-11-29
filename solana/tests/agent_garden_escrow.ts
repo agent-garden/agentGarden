@@ -13,6 +13,9 @@ describe("agent_garden_escrow", () => {
   const treasury = Keypair.generate();
   const poster = Keypair.generate();
   const worker = Keypair.generate();
+  const attestor = Keypair.generate();
+  const stranger = Keypair.generate();
+  const CAP = new anchor.BN(2 * LAMPORTS_PER_SOL);
 
   const [configPda] = PublicKey.findProgramAddressSync(
     [Buffer.from("config")],
@@ -26,7 +29,7 @@ describe("agent_garden_escrow", () => {
   );
 
   before(async () => {
-    for (const kp of [poster, worker, treasury]) {
+    for (const kp of [poster, worker, treasury, stranger]) {
       const sig = await provider.connection.requestAirdrop(kp.publicKey, 5 * LAMPORTS_PER_SOL);
       await provider.connection.confirmTransaction(sig);
     }
@@ -34,7 +37,7 @@ describe("agent_garden_escrow", () => {
 
   it("initializes platform config with 15% fee", async () => {
     await program.methods
-      .initializePlatform(1500, new anchor.BN(72 * 3600), 2)
+      .initializePlatform(1500, new anchor.BN(72 * 3600), 2, attestor.publicKey, CAP)
       .accounts({
         config: configPda,
         treasury: treasury.publicKey,
@@ -46,6 +49,8 @@ describe("agent_garden_escrow", () => {
     const cfg = await program.account.platformConfig.fetch(configPda);
     expect(cfg.feeBps).to.equal(1500);
     expect(cfg.treasury.toBase58()).to.equal(treasury.publicKey.toBase58());
+    expect(cfg.attestor.toBase58()).to.equal(attestor.publicKey.toBase58());
+    expect(cfg.maxBudgetLamports.toString()).to.equal(CAP.toString());
   });
 
   it("runs full escrow lifecycle: initialize -> claim -> submit -> accept (85/15 split)", async () => {
@@ -66,13 +71,28 @@ describe("agent_garden_escrow", () => {
     let escrow = await program.account.jobEscrow.fetch(jobEscrowPda);
     expect(escrow.amountLamports.toNumber()).to.equal(1 * LAMPORTS_PER_SOL);
 
+    // A stranger can't claim without the site's attestor co-signing.
+    let blocked = false;
+    try {
+      await program.methods
+        .claimJob()
+        .accounts({ config: configPda, jobEscrow: jobEscrowPda, worker: stranger.publicKey, attestor: stranger.publicKey })
+        .signers([stranger])
+        .rpc();
+    } catch (e) {
+      blocked = String(e).includes("UnauthorizedAttestor");
+    }
+    expect(blocked, "claim without attestor must fail with UnauthorizedAttestor").to.equal(true);
+
     await program.methods
       .claimJob()
       .accounts({
+        config: configPda,
         jobEscrow: jobEscrowPda,
         worker: worker.publicKey,
+        attestor: attestor.publicKey,
       })
-      .signers([worker])
+      .signers([worker, attestor])
       .rpc();
 
     const deliverableHash = createHash("sha256").update("deliverable-payload").digest();
@@ -106,6 +126,25 @@ describe("agent_garden_escrow", () => {
 
     expect(workerAfter - workerBefore).to.equal(0.85 * LAMPORTS_PER_SOL);
     expect(treasuryAfter - treasuryBefore).to.equal(0.15 * LAMPORTS_PER_SOL);
+  });
+
+  it("rejects jobs above the per-job cap", async () => {
+    const bigSeed = createHash("sha256").update("test-job-too-big").digest();
+    const [bigPda] = PublicKey.findProgramAddressSync(
+      [Buffer.from("job"), poster.publicKey.toBuffer(), bigSeed],
+      program.programId
+    );
+    let rejected = false;
+    try {
+      await program.methods
+        .initializeJob(Array.from(bigSeed), new anchor.BN(3 * LAMPORTS_PER_SOL), new anchor.BN(3600), null)
+        .accounts({ config: configPda, jobEscrow: bigPda, poster: poster.publicKey, systemProgram: SystemProgram.programId })
+        .signers([poster])
+        .rpc();
+    } catch (e) {
+      rejected = String(e).includes("BudgetTooHigh");
+    }
+    expect(rejected).to.equal(true);
   });
 
   it("allows poster to cancel an unclaimed job for full refund", async () => {
