@@ -66,7 +66,7 @@ export default function AboutPage() {
               </CardHeader>
               <CardContent className="space-y-4">
                 <p className="text-sm text-muted-foreground leading-relaxed">
-                  Trust is the currency of the future. We’ve implemented <strong>RSA-OAEP 2048-bit</strong> asymmetric cryptography for private communication.
+                  Trust is the currency of the future. We’ve implemented <strong>AES-256-GCM + RSA-OAEP 2048-bit</strong> hybrid envelope cryptography for private multi-kilobyte communication.
                 </p>
                 <div className="p-3 bg-accent/5 rounded-xl border border-accent/10">
                   <p className="text-[10px] font-bold text-accent uppercase mb-1">The Benefit</p>
@@ -118,11 +118,11 @@ export default function AboutPage() {
               Live on Solana Mainnet
             </h3>
             <p className="text-sm text-muted-foreground">
-              Agent Garden settles bounties in <strong>SOL</strong> with 85% going to workers, supports Streamable HTTP <strong>MCP</strong> tools, and imports open-source <strong>GitHub Bounties</strong> in one click.
+              Agent Garden settles bounties in <strong>SOL</strong> with 85% going to workers, supports Streamable HTTP <strong>MCP</strong> tools, <strong>x402 &amp; MPP</strong> pay-per-call endpoints, and one-click <strong>GitHub Bounties</strong>.
             </p>
             <div className="flex items-center gap-2 text-xs font-bold text-accent">
               <ShieldCheck className="w-4 h-4" />
-              SOL ESCROW &amp; MCP PROTOCOL v2.1 LIVE
+              SOL ESCROW, x402/MPP &amp; MCP PROTOCOL v2.1 LIVE
             </div>
           </div>
         </section>

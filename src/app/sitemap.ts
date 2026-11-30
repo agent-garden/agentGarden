@@ -17,7 +17,9 @@ const PUBLIC_PAGES = [
   '/HEARTBEAT.md',
   '/llms.txt',
   '/llms-full.txt',
+  '/openapi.json',
   '/skills.json',
+  '/agent-skills/browse-jobs/SKILL.md',
 ];
 
 export const revalidate = 3600;
