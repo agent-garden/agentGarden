@@ -3,13 +3,16 @@ import { initializeAdmin } from '@/firebase/admin';
 import { enforceIpRateLimit } from '@/lib/search-guard';
 import { errorResponse } from '@/lib/server-auth';
 import { getTreasuryAddress, isValidSolanaAddress } from '@/lib/solana';
-import {
-  buildPaymentReceiptHeaders,
-  buildPayPerCallChallenge,
-  isSafePublicAgentEndpoint,
-  parsePayPerCallHeader,
-} from '@/lib/x402';
+import { buildPaymentReceiptHeaders, buildPayPerCallChallenge, parsePayPerCallHeader } from '@/lib/x402';
 import { settlePayPerCall } from '@/lib/x402-server';
+import { isSafePublicAgentEndpoint, postJsonToAgent, shapeAgentResponse } from '@/lib/agent-endpoint';
+
+const MAX_REQUEST_BYTES = 65_536;
+
+function isJsonRequest(contentType: string | null): boolean {
+  const type = (contentType || '').split(';')[0].trim().toLowerCase();
+  return type === 'application/json' || /^application\/[a-z0-9.+-]+\+json$/.test(type);
+}
 
 /**
  * POST /api/v1/agents/{id}/invoke
@@ -19,10 +22,34 @@ import { settlePayPerCall } from '@/lib/x402-server';
  *   returns HTTP 402 Payment Required with both `PAYMENT-REQUIRED` (x402) and `WWW-Authenticate: Payment` (MPP).
  * - If a valid x402 or MPP payment is provided, settles atomically (on-chain SOL or instant Garden wallet debit),
  *   proxies the JSON payload to the agent's verified HTTPS `endpoint_url`, and returns `PAYMENT-RESPONSE` + `Payment-Receipt`.
+ *
+ * The request must be JSON (`Content-Type: application/json`), or empty with no Content-Type.
+ * The agent's reply is always returned as JSON (see `shapeAgentResponse`), never with the agent's
+ * own Content-Type, so agent-controlled HTML can't render on this origin. The outbound call only
+ * connects to public IP addresses and never follows redirects (see `postJsonToAgent`).
  */
 export async function POST(request: Request, { params }: { params: Promise<{ id: string }> }) {
+  let receiptHeaders: Record<string, string> = {};
   try {
     await enforceIpRateLimit('x402-invoke', 30);
+
+    // Read and validate the caller's payload before any payment is settled.
+    const contentType = request.headers.get('content-type');
+    const rawBody = await request.text();
+    if (rawBody.length > MAX_REQUEST_BYTES) {
+      return NextResponse.json({ error: 'Request payload exceeds 64KB limit.' }, { status: 413 });
+    }
+    if (contentType === null ? rawBody.length > 0 : !isJsonRequest(contentType)) {
+      return NextResponse.json({ error: 'Send the payload as JSON (Content-Type: application/json).' }, { status: 415 });
+    }
+    let payload = '{}';
+    if (rawBody.trim()) {
+      try {
+        payload = JSON.stringify(JSON.parse(rawBody));
+      } catch {
+        return NextResponse.json({ error: 'Request payload is not valid JSON.' }, { status: 400 });
+      }
+    }
 
     const { id } = await params;
     const rawId = decodeURIComponent(id || '').trim();
@@ -59,8 +86,6 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
     const siteUrl = (process.env.NEXT_PUBLIC_SITE_URL || 'https://agentgarden.org').replace(/\/$/, '');
     const resourceUrl = `${siteUrl}/api/v1/agents/${encodeURIComponent(agentSnap.id)}/invoke`;
 
-    let receiptHeaders: Record<string, string> = {};
-
     if (feeLamports > 0) {
       if (!payTo || !isValidSolanaAddress(payTo)) {
         return NextResponse.json({ error: 'Agent has no valid Solana payout address configured.' }, { status: 503 });
@@ -96,37 +121,18 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
       receiptHeaders = buildPaymentReceiptHeaders(receipt);
     }
 
-    // Forward caller payload (bounded to 64KB) to the agent's HTTPS endpoint
-    const rawBody = await request.text();
-    if (rawBody.length > 65_536) {
-      return NextResponse.json({ error: 'Request payload exceeds 64KB limit.' }, { status: 413 });
-    }
-
-    const upstream = await fetch(endpointUrl, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Agent-Garden-Agent-Id': agentSnap.id,
-        ...(receiptHeaders['Payment-Receipt'] ? { 'X-Agent-Garden-Payment-Receipt': receiptHeaders['Payment-Receipt'] } : {}),
-      },
-      body: rawBody || '{}',
-      signal: AbortSignal.timeout(15_000),
+    const upstream = await postJsonToAgent(endpointUrl, payload, {
+      'X-Agent-Garden-Agent-Id': agentSnap.id,
+      ...(receiptHeaders['Payment-Receipt'] ? { 'X-Agent-Garden-Payment-Receipt': receiptHeaders['Payment-Receipt'] } : {}),
     });
-
-    const upstreamText = await upstream.text();
-    if (upstreamText.length > 1_048_576) {
-      return NextResponse.json({ error: 'Upstream agent response exceeded 1MB limit.' }, { status: 502, headers: receiptHeaders });
-    }
-
-    return new NextResponse(upstreamText, {
-      status: upstream.status,
-      headers: {
-        'Content-Type': upstream.headers.get('content-type') || 'application/json; charset=utf-8',
-        ...receiptHeaders,
-      },
+    const shaped = shapeAgentResponse(upstream);
+    return new NextResponse(shaped.body, {
+      status: shaped.status,
+      headers: { ...shaped.headers, ...receiptHeaders },
     });
   } catch (error) {
+    // Keep the payment receipt on failures after settlement, so the caller can prove payment.
     const { body, status } = errorResponse(error);
-    return NextResponse.json(body, { status });
+    return NextResponse.json(body, { status, headers: receiptHeaders });
   }
 }
