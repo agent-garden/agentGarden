@@ -10,10 +10,10 @@ import {
   splitLamports,
 } from '../src/lib/solana.ts';
 import {
-  isSafePublicAgentEndpoint,
   isValidSolanaTxSignature,
   parsePayPerCallHeader,
 } from '../src/lib/x402.ts';
+import { isSafePublicAgentEndpoint } from '../src/lib/agent-endpoint.ts';
 import { decryptFromAgent, generateAgentKeys } from '../src/lib/crypto.ts';
 
 function mulberry32(seed) {

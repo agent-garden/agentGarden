@@ -7,10 +7,10 @@ import {
   buildPaymentReceiptHeaders,
   buildPayPerCallChallenge,
   getSolanaCaip2Network,
-  isSafePublicAgentEndpoint,
   isValidSolanaTxSignature,
   parsePayPerCallHeader,
 } from '../src/lib/x402.ts';
+import { isSafePublicAgentEndpoint } from '../src/lib/agent-endpoint.ts';
 
 const VALID_SIG = bs58.encode(new Uint8Array(64).fill(7));
 

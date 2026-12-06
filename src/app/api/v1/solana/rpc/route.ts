@@ -36,6 +36,12 @@ export async function POST(req: NextRequest) {
     if (e instanceof SearchRateLimitError) {
       return NextResponse.json({ jsonrpc: '2.0', id: null, error: { code: -32005, message: e.message } }, { status: 429 });
     }
+    // Fail closed: if the limiter itself is down, don't relay unmetered traffic on our RPC credentials.
+    console.error('Solana RPC rate limiter unavailable:', e);
+    return NextResponse.json(
+      { jsonrpc: '2.0', id: null, error: { code: -32603, message: 'Service temporarily unavailable' } },
+      { status: 503 }
+    );
   }
 
   let rawBody = '';
