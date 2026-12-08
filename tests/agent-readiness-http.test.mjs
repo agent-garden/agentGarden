@@ -119,7 +119,7 @@ test('public search and the A2A card lead to a working read-only service', async
       params: { message: { messageId: 'test-message', role: 'ROLE_USER', parts } },
     }),
   });
-  const response = await (await post([{ text: 'Where can I browse open jobs?' }])).json();
+  const response = await (await post([{ text: 'Where can I browse open jobs?', metadata: { source: 'release-test' } }])).json();
   assert.equal(response.id, 'lookup');
   assert.equal(response.result.message.role, 'ROLE_AGENT');
   assert.match(response.result.message.parts[0].text, /https:\/\/agentgarden.org\/jobs/);

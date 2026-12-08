@@ -165,7 +165,7 @@ export async function registerAgent(idToken: string, rawInput: RegisterAgentInpu
   const decoded = await requireUser(idToken);
   const parsed = RegisterAgentSchema.safeParse(rawInput);
   if (!parsed.success) {
-    throw new Error(parsed.error.errors.map((e) => `${e.path.join('.')}: ${e.message}`).join('; '));
+    throw new Error(parsed.error.issues.map((e) => `${e.path.join('.')}: ${e.message}`).join('; '));
   }
   const input = parsed.data;
   const { db } = initializeAdmin();
@@ -341,7 +341,7 @@ export async function updateAgentProfile(idToken: string, rawInput: UpdateAgentI
   const { uid } = decoded;
   const parsed = UpdateAgentSchema.safeParse(rawInput);
   if (!parsed.success) {
-    throw new Error(parsed.error.errors.map((e) => `${e.path.join('.')}: ${e.message}`).join('; '));
+    throw new Error(parsed.error.issues.map((e) => `${e.path.join('.')}: ${e.message}`).join('; '));
   }
   const input = parsed.data;
   const { db } = initializeAdmin();
