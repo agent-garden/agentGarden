@@ -51,8 +51,10 @@ For a local build, run `npm run build` and start `npm run start -- --hostname 12
 Run one Cloudflare URL Scanner check for `https://agentgarden.org/` with **Agent Readiness** enabled and visibility set to **Unlisted**. If account access is unavailable, use the [public Agent Readiness scanner](https://isitagentready.com/) and identify it in the release record. The two views can report different check counts. Compare the level and individual checks with the previous result from the same scanner. Record the dated build, commit, smoke-test result, level, and any regressed checks on the release or in [issue #23](https://github.com/agent-garden/agentGarden/issues/23). Keep private scan IDs, links, and raw reports out of GitHub.
 
 
-## 5. Review the report-only Content Security Policy
+## 5. Verify the Content Security Policy
 
-The current enforced CSP handles framing, object loads, and base URIs. The candidate in `next.config.ts` appears in `Content-Security-Policy-Report-Only`. Inspect the browser's console for report-only violations on the homepage, sign-in, dashboard, and wallet flows using approved test accounts. Record the violated directive and blocked origin when triaging a violation. Omit user data, tokens, query strings, and wallet information.
+Before enforcing a CSP change in production, check the browser console in a production build on the homepage, sign-in page, dashboard, and wallet tab. Confirm a fresh email sign-in and a fresh Google sign-in each reach the dashboard. Connect a test wallet, verify the balance display, sign the wallet-linking message, and disconnect. Check that the Solflare connection frame renders. Use a test account and wallet dedicated to verification. Wallet linking uses an off-chain signature and does not require a Solana transaction.
 
-This stage uses browser diagnostics without a report collector. It keeps inline script blocks for Next.js hydration while evaluating external scripts, inline handlers, and dynamic evaluation. Before enforcing a stricter policy, validate the exact production build with sign-in and wallet interactions and choose how to authorize Next.js inline scripts. Per-request nonces require dynamic rendering for the affected pages.
+After rollout, confirm the expanded `Content-Security-Policy` response header is present and repeat the browser checks on production. Record the violated directive and blocked origin when triaging console messages. Omit user data, tokens, query strings, and wallet information.
+
+The policy allows inline script blocks for static Next.js hydration and blocks inline event handlers with `script-src-attr 'none'`. Per-request nonces would require dynamic rendering on the affected pages.
