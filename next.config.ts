@@ -12,6 +12,21 @@ const securityHeaders = [
   { key: 'Content-Security-Policy', value: "frame-ancestors 'none'; object-src 'none'; base-uri 'self'" },
 ];
 
+// Keep the candidate separate from the enforcement policy while testing browser flows.
+const reportOnlyCsp = [
+  "default-src 'self'",
+  "script-src 'self' 'unsafe-inline'",
+  "script-src-attr 'none'",
+  "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+  "font-src 'self' https://fonts.gstatic.com",
+  "img-src 'self' https: data: blob:",
+  "connect-src 'self' https: wss:",
+  "frame-src 'self' https://studio-8024979567-b295c.firebaseapp.com https://accounts.google.com",
+  "worker-src 'self' blob:",
+  "object-src 'none'",
+  "base-uri 'self'",
+].join('; ');
+
 const discoveryLinkHeader = [
   '<https://agentgarden.org/.well-known/ai-catalog.json>; rel="ai-catalog"; type="application/json"',
   '<https://agentgarden.org/.well-known/api-catalog>; rel="api-catalog"',
@@ -28,7 +43,10 @@ const nextConfig: NextConfig = {
   distDir: process.env.NEXT_DIST_DIR || '.next',
   async headers() {
     return [
-      { source: '/:path*', headers: securityHeaders },
+      {
+        source: '/:path*',
+        headers: [...securityHeaders, { key: 'Content-Security-Policy-Report-Only', value: reportOnlyCsp }],
+      },
       {
         source: '/',
         headers: [

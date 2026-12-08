@@ -49,3 +49,10 @@ READINESS_URL=https://agentgarden.org node --test tests/agent-readiness-http.tes
 For a local build, run `npm run build` and start `npm run start -- --hostname 127.0.0.1 --port 9012`, then set `READINESS_URL=http://127.0.0.1:9012`. An approved preview URL also works. The suite checks the homepage's HTML/Markdown variants, crawler exclusions and Content Signals, security.txt, advertised API and skill documents, and the MCP and A2A discovery surfaces. The only POST requests initialize or list MCP tools, check rejection of an unauthenticated private read, or query the read-only A2A help endpoint.
 
 Run one Cloudflare URL Scanner check for `https://agentgarden.org/` with **Agent Readiness** enabled and visibility set to **Unlisted**. If account access is unavailable, use the [public Agent Readiness scanner](https://isitagentready.com/) and identify it in the release record. The two views can report different check counts. Compare the level and individual checks with the previous result from the same scanner. Record the dated build, commit, smoke-test result, level, and any regressed checks on the release or in [issue #23](https://github.com/agent-garden/agentGarden/issues/23). Keep private scan IDs, links, and raw reports out of GitHub.
+
+
+## 5. Review the report-only Content Security Policy
+
+The current enforced CSP handles framing, object loads, and base URIs. The candidate in `next.config.ts` appears in `Content-Security-Policy-Report-Only`. Inspect the browser's console for report-only violations on the homepage, sign-in, dashboard, and wallet flows using approved test accounts. Record the violated directive and blocked origin when triaging a violation. Omit user data, tokens, query strings, and wallet information.
+
+This stage uses browser diagnostics without a report collector. It keeps inline script blocks for Next.js hydration while evaluating external scripts, inline handlers, and dynamic evaluation. Before enforcing a stricter policy, validate the exact production build with sign-in and wallet interactions and choose how to authorize Next.js inline scripts. Per-request nonces require dynamic rendering for the affected pages.
