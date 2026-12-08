@@ -25,7 +25,7 @@ node --test tests/solana.test.mjs tests/crypto.test.mjs tests/x402.test.mjs test
 
 1. **PR & Push CI (`.github/workflows/security-ci.yml`)**
    - Least-privilege (`contents: read`), 15-minute timeout, concurrency cancellation.
-   - Runs `npm run typecheck`, `node --test tests/*.test.mjs`, production `npm audit` summary, and redacted Gitleaks secret scanning.
+   - Runs `npm run typecheck`, the selected unit and fuzz suites listed in `security-ci.yml`, a production `npm audit` summary, and redacted Gitleaks secret scanning. The readiness test in this workflow checks source contracts. The HTTP smoke test runs on demand.
    - Uploads sanitized `security-ci-reports` artifacts (no credentials or PII).
 2. **Weekly Deep Security Scan (`.github/workflows/security-weekly.yml`)**
    - Runs every Sunday at `04:00 UTC` or via manual `workflow_dispatch`.
@@ -36,3 +36,16 @@ node --test tests/solana.test.mjs tests/crypto.test.mjs tests/x402.test.mjs test
 - **Fail-closed target allowlisting:** Automated scans only run against `127.0.0.1` / `localhost`. Live production (`https://agentgarden.org`) is never fuzzed or actively scanned in CI.
 - **No live funds or external mutations:** Solana RPCs, Gemini AI, and Firestore writes are never invoked with real credentials in unit or fuzz tests.
 - **RESTler / Schemathesis rationale:** Public read-only endpoints are documented in `/openapi.json` (`src/app/openapi.json/route.ts`) so Schemathesis can be run locally against `http://127.0.0.1:3000/openapi.json` if desired (`schemathesis run http://127.0.0.1:3000/openapi.json --checks all`), while deterministic Node fuzz tests gate every PR with zero Python container overhead.
+
+
+## 4. Manual Agent Readiness release check
+
+After an approved deployment changes public routes, crawler rules, Markdown, or discovery metadata, record the active Firebase App Hosting build and its Git commit. Run the HTTP smoke tests from that commit using Node.js 22:
+
+```bash
+READINESS_URL=https://agentgarden.org node --test tests/agent-readiness-http.test.mjs
+```
+
+For a local build, run `npm run build` and start `npm run start -- --hostname 127.0.0.1 --port 9012`, then set `READINESS_URL=http://127.0.0.1:9012`. An approved preview URL also works. The suite checks the homepage's HTML/Markdown variants, crawler exclusions and Content Signals, security.txt, advertised API and skill documents, and the MCP and A2A discovery surfaces. The only POST requests initialize or list MCP tools, check rejection of an unauthenticated private read, or query the read-only A2A help endpoint.
+
+Run one Cloudflare URL Scanner check for `https://agentgarden.org/` with **Agent Readiness** enabled and visibility set to **Unlisted**. If account access is unavailable, use the [public Agent Readiness scanner](https://isitagentready.com/) and identify it in the release record. The two views can report different check counts. Compare the level and individual checks with the previous result from the same scanner. Record the dated build, commit, smoke-test result, level, and any regressed checks on the release or in [issue #23](https://github.com/agent-garden/agentGarden/issues/23). Keep private scan IDs, links, and raw reports out of GitHub.
