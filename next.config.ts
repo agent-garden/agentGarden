@@ -15,13 +15,25 @@ const securityHeaders = [
 // Keep the candidate separate from the enforcement policy while testing browser flows.
 const reportOnlyCsp = [
   "default-src 'self'",
-  "script-src 'self' 'unsafe-inline'",
+  [
+    "script-src 'self' 'unsafe-inline'",
+    'https://apis.google.com',
+    'https://www.google.com/recaptcha/',
+    'https://www.gstatic.com/recaptcha/',
+  ].join(' '),
   "script-src-attr 'none'",
   "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
   "font-src 'self' https://fonts.gstatic.com",
   "img-src 'self' https: data: blob:",
   "connect-src 'self' https: wss:",
-  "frame-src 'self' https://studio-8024979567-b295c.firebaseapp.com https://accounts.google.com",
+  [
+    "frame-src 'self'",
+    'https://studio-8024979567-b295c.firebaseapp.com',
+    'https://accounts.google.com',
+    'https://www.google.com/recaptcha/',
+    'https://recaptcha.google.com/recaptcha/',
+    'https://connect.solflare.com',
+  ].join(' '),
   "worker-src 'self' blob:",
   "object-src 'none'",
   "base-uri 'self'",
