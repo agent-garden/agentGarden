@@ -8,7 +8,7 @@ const RequestEnvelope = z.object({
   jsonrpc: z.literal('2.0'),
   id: z.union([z.string(), z.number(), z.null()]).optional(),
   method: z.string(),
-  params: z.unknown(),
+  params: z.unknown().optional(),
 });
 const SearchMessage = z.object({
   message: z.object({
@@ -17,7 +17,7 @@ const SearchMessage = z.object({
     parts: z.array(z.object({
       text: z.string(),
       mediaType: z.literal('text/plain').optional(),
-      metadata: z.record(z.unknown()).optional(),
+      metadata: z.record(z.string(), z.unknown()).optional(),
     }).strict()).min(1).max(4),
   }),
 });
