@@ -19,7 +19,7 @@ test('#18: security.txt route defines valid RFC 9116 fields and future expiry', 
 
 test('#19: robots.txt route declares Content-Signal and preserves Disallow + Sitemap', async () => {
   const src = await readFile(path.join(ROOT, 'src/app/robots.txt/route.ts'), 'utf8');
-  assert.match(src, /Content-Signal:\s*ai-train=no,\s*search=yes,\s*ai-input=yes/);
+  assert.match(src, /Content-Signal:\s*ai-train=yes,\s*search=yes,\s*ai-input=yes/);
   assert.match(src, /Disallow:\s*\/admin/);
   assert.match(src, /Disallow:\s*\/dashboard/);
   assert.match(src, /Disallow:\s*\/api\//);

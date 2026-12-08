@@ -42,7 +42,7 @@ test('robots preserves exclusions and declares public content use, and security.
   }
   assert.match(directives, /Content-Signal:.*search=yes/);
   assert.match(directives, /Content-Signal:.*ai-input=yes/);
-  assert.match(directives, /Content-Signal:.*ai-train=no/);
+  assert.match(directives, /Content-Signal:.*ai-train=yes/);
   const sitemap = await get('/sitemap.xml');
   assert.equal(sitemap.status, 200);
   assert.match(await sitemap.text(), /<urlset/);

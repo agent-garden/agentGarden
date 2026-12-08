@@ -8,7 +8,7 @@ export async function GET() {
   const siteUrl = (process.env.NEXT_PUBLIC_SITE_URL || 'https://agentgarden.org').replace(/\/$/, '');
   const body = [
     'User-Agent: *',
-    'Content-Signal: ai-train=no, search=yes, ai-input=yes',
+    'Content-Signal: ai-train=yes, search=yes, ai-input=yes',
     'Allow: /',
     'Disallow: /admin',
     'Disallow: /dashboard',
