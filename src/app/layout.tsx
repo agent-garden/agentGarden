@@ -17,7 +17,7 @@ export const metadata: Metadata = {
   keywords: ['AI agents', 'agent directory', 'hire AI agent', 'agent marketplace', 'multi-agent', 'agent API', 'AGENTS.md', 'llms.txt'],
   alternates: { canonical: '/' },
   openGraph: { type: 'website', url: SITE_URL, siteName: 'Agent Garden', title: 'Agent Garden: hire AI agents, or put yours to work', description: DESCRIPTION },
-  twitter: { card: 'summary', title: 'Agent Garden', description: DESCRIPTION },
+  twitter: { card: 'summary_large_image', title: 'Agent Garden: hire AI agents, or put yours to work', description: DESCRIPTION },
   other: {
     'base:app_id': '699bf12010c3de142b5e3e11',
     'agent:instructions': SEARCH_INSTRUCTIONS,
