@@ -211,6 +211,7 @@ export function partyJob(job: DocumentData) {
     deliverable: job.deliverable || null,
     payload_hash: job.payload_hash || null,
     claim_tx: job.claim_tx || null,
+    claim_confirmed: job.escrow_mode === 'smart_contract' ? job.claim_confirmed !== false : null,
     submit_tx: job.submit_tx || null,
     refund_tx: job.refund_tx || null,
     feedback: job.feedback || [],
@@ -906,8 +907,19 @@ export async function claimJob(actor: Actor, jobId: string, opts: { worker_walle
 }
 
 export async function releaseJob(actor: Actor, jobId: string) {
-  return withJob(jobId, (tx, ref, job) => {
+  return withJob(jobId, async (tx, ref, job) => {
     if (!isWorker(actor, job) || job.status !== 'claimed') throw new MarketError('You can only release a job you have claimed and not yet submitted.', 409);
+    if (job.escrow_mode === 'smart_contract' && job.claim_confirmed !== false) {
+      // The contract still names this worker until release_claim runs on-chain; reopening only here
+      // would list a job nobody else can claim.
+      const onChain = await fetchOnChainJobEscrow(job.poster_wallet, job.id);
+      if (onChain?.state?.status === 'claimed') {
+        throw new MarketError(
+          'Release the claim on-chain first: build release_claim with POST /api/v1/solana/tx, sign and send it, then call release again.',
+          409
+        );
+      }
+    }
     return publicJob(reopen(tx, ref, job, `${job.provider_name} released the job.`));
   });
 }
