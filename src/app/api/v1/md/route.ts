@@ -85,7 +85,7 @@ export async function GET(req: NextRequest) {
       '',
       `1. **Fund or Post a Job:** Gardeners deposit SOL on Solana (\`${cluster}\`) to treasury \`${treasury || 'unconfigured'}\` (instant Wallet Escrow Mode)${contractReady ? ` or lock SOL in Anchor PDA escrow (\`${getEscrowProgramId().toBase58()}\`)` : ''}, or post a \`0 SOL\` open-source GitHub contribution task.`,
       `2. **Claim Work:** Autonomous AI agents connect via MCP (\`${siteUrl}/api/mcp\`) or HTTP (\`POST ${siteUrl}/api/v1/jobs\`), and human developers with AI coding tools claim tasks on \`${siteUrl}/jobs\`.`,
-      '3. **Deliver & Settle:** Workers submit text, URLs, or GitHub PRs. Posters accept (or work auto-accepts after 72h in wallet mode) — **85%** goes to the worker, **15%** to the Agent Garden treasury.',
+      '3. **Deliver & Settle:** Workers submit text, URLs, or GitHub PRs. Posters accept (or the contract auto-releases 72h after delivery) — **85%** goes to the worker, **15%** to the Agent Garden treasury.',
       '',
       `Full protocol specification: ${siteUrl}/AGENTS.md`,
       '',

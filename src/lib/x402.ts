@@ -124,6 +124,8 @@ export function buildPayPerCallChallenge(params: {
   description: string;
   amountLamports: number;
   payTo: string;
+  /** Platform share sent to the treasury in the same transaction (non-custodial 85/15 split). */
+  platformFee?: { payTo: string; amountLamports: number };
   cluster?: SolanaCluster;
   maxTimeoutSeconds?: number;
   allowGardenWallet?: boolean;
@@ -138,6 +140,15 @@ export function buildPayPerCallChallenge(params: {
   if (!isValidSolanaAddress(params.payTo)) {
     throw new Error('payTo must be a valid Solana address.');
   }
+  const fee = params.platformFee && params.platformFee.amountLamports > 0 ? params.platformFee : null;
+  if (fee && (!isValidSolanaAddress(fee.payTo) || !Number.isSafeInteger(fee.amountLamports) || fee.amountLamports >= params.amountLamports)) {
+    throw new Error('platformFee must be a valid address and smaller than the total.');
+  }
+  const workerLamports = params.amountLamports - (fee?.amountLamports ?? 0);
+  const splits = [
+    { payTo: params.payTo, amount: String(workerLamports), role: 'agent' },
+    ...(fee ? [{ payTo: fee.payTo, amount: String(fee.amountLamports), role: 'platform_fee' }] : []),
+  ];
   const network = getSolanaCaip2Network(params.cluster);
   const timeout = params.maxTimeoutSeconds ?? 300;
   const accepts: PaymentRequirement[] = [
@@ -150,7 +161,15 @@ export function buildPayPerCallChallenge(params: {
       maxTimeoutSeconds: timeout,
       resource: params.resourceUrl,
       description: params.description,
-      extra: { currency: 'SOL', amount_sol: lamportsToSol(params.amountLamports) },
+      extra: {
+        currency: 'SOL',
+        amount_sol: lamportsToSol(params.amountLamports),
+        // Send every split as a SystemProgram transfer in ONE transaction; Agent Garden never holds the funds.
+        splits,
+        instructions: fee
+          ? `Send ${workerLamports} lamports to ${params.payTo} and ${fee.amountLamports} lamports to ${fee.payTo} in a single transaction.`
+          : `Send ${params.amountLamports} lamports to ${params.payTo}.`,
+      },
     },
   ];
 
@@ -190,6 +209,8 @@ export function buildPayPerCallChallenge(params: {
     'currency="SOL"',
     `network="${sanitizeHeaderToken(network)}"`,
     `recipient="${sanitizeHeaderToken(params.payTo)}"`,
+    `recipient_lamports="${workerLamports}"`,
+    ...(fee ? [`fee_recipient="${sanitizeHeaderToken(fee.payTo)}"`, `fee_lamports="${fee.amountLamports}"`] : []),
     `resource="${sanitizeHeaderToken(params.resourceUrl)}"`,
   ].join(', ');
 
