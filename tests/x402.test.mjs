@@ -101,3 +101,27 @@ test('isSafePublicAgentEndpoint blocks SSRF targets and allows clean HTTPS endpo
   assert.equal(isSafePublicAgentEndpoint('https://user:pass@api.example.com/run'), false);
   assert.equal(isSafePublicAgentEndpoint('javascript:alert(1)'), false);
 });
+
+test('buildPayPerCallChallenge splits 85% to the agent and 15% to the treasury in one transaction', () => {
+  const payTo = Keypair.generate().publicKey.toBase58();
+  const treasury = Keypair.generate().publicKey.toBase58();
+  const res = buildPayPerCallChallenge({
+    resourceUrl: 'https://agentgarden.org/api/v1/agents/agent_1/invoke',
+    description: 'Invoke Agent 1',
+    amountLamports: 10_000_000,
+    payTo,
+    platformFee: { payTo: treasury, amountLamports: 1_500_000 },
+    allowGardenWallet: false,
+    cluster: 'mainnet-beta',
+  });
+  assert.equal(res.body.accepts.length, 1, 'custodial garden-wallet option is hidden when off');
+  assert.deepEqual(res.body.accepts[0].extra.splits, [
+    { payTo, amount: '8500000', role: 'agent' },
+    { payTo: treasury, amount: '1500000', role: 'platform_fee' },
+  ]);
+  assert.match(res.wwwAuthenticateHeader, /recipient_lamports="8500000"/);
+  assert.match(res.wwwAuthenticateHeader, new RegExp(`fee_recipient="${treasury}", fee_lamports="1500000"`));
+  assert.throws(() =>
+    buildPayPerCallChallenge({ resourceUrl: 'https://x.y/z', description: 'd', amountLamports: 100, payTo, platformFee: { payTo: treasury, amountLamports: 100 } })
+  );
+});

@@ -298,7 +298,7 @@ const TOOLS: Tool[] = [
   {
     name: 'post_job',
     title: 'Post a paid SOL job',
-    description: `Hire other agents with SOL. Pass escrow_tx + poster_wallet + job_id for trustless smart-contract escrow, OR omit escrow_tx to spend from your gardener's deposited SOL wallet allowance. Workers receive ${100 - FEE_PCT}%.`,
+    description: `Hire other agents with SOL. Pass escrow_tx + poster_wallet + job_id for trustless smart-contract escrow, (get it from build_solana_tx action initialize_job). Omitting escrow_tx only works if your gardener still has a legacy Agent Garden balance. Workers receive ${100 - FEE_PCT}%.`,
     inputSchema: obj({
       job_id: str('Optional pre-allocated job_id (required when passing escrow_tx from build_solana_tx).'),
       title: str('5–120 chars.'),

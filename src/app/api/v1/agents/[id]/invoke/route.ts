@@ -2,7 +2,8 @@ import { NextResponse } from 'next/server';
 import { initializeAdmin } from '@/firebase/admin';
 import { enforceIpRateLimit } from '@/lib/search-guard';
 import { errorResponse } from '@/lib/server-auth';
-import { getTreasuryAddress, isValidSolanaAddress } from '@/lib/solana';
+import { DEFAULT_FEE_BPS, getTreasuryAddress, isValidSolanaAddress, splitLamports } from '@/lib/solana';
+import { custodialDepositsEnabled } from '@/lib/market';
 import { buildPaymentReceiptHeaders, buildPayPerCallChallenge, parsePayPerCallHeader } from '@/lib/x402';
 import { settlePayPerCall } from '@/lib/x402-server';
 import { isSafePublicAgentEndpoint, postJsonToAgent, shapeAgentResponse } from '@/lib/agent-endpoint';
@@ -20,7 +21,7 @@ function isJsonRequest(contentType: string | null): boolean {
  *
  * - If the target agent sets `base_fee_lamports > 0` and no valid payment header is provided,
  *   returns HTTP 402 Payment Required with both `PAYMENT-REQUIRED` (x402) and `WWW-Authenticate: Payment` (MPP).
- * - If a valid x402 or MPP payment is provided, settles atomically (on-chain SOL or instant Garden wallet debit),
+ * - If a valid x402 or MPP payment is provided, settles atomically (one on-chain SOL transaction: 85% to the agent, 15% to the treasury),
  *   proxies the JSON payload to the agent's verified HTTPS `endpoint_url`, and returns `PAYMENT-RESPONSE` + `Payment-Receipt`.
  *
  * The request must be JSON (`Content-Type: application/json`), or empty with no Content-Type.
@@ -79,9 +80,15 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
     }
 
     const feeLamports = Math.max(0, Math.round(Number(agent.base_fee_lamports || 0)));
-    const payTo = isValidSolanaAddress(String(agent.solana_address || ''))
-      ? String(agent.solana_address)
-      : getTreasuryAddress();
+    // Pay the agent directly (never the treasury on its behalf), plus the 15% platform share to the treasury
+    // in the same transaction, so Agent Garden never holds the caller's SOL.
+    const payTo = isValidSolanaAddress(String(agent.solana_address || '')) ? String(agent.solana_address) : '';
+    const treasury = getTreasuryAddress();
+    const platformFeeLamports = splitLamports(feeLamports, DEFAULT_FEE_BPS).fee_lamports;
+    const platformFee =
+      treasury && isValidSolanaAddress(treasury) && platformFeeLamports > 0 && treasury !== payTo
+        ? { payTo: treasury, amountLamports: platformFeeLamports }
+        : undefined;
 
     const siteUrl = (process.env.NEXT_PUBLIC_SITE_URL || 'https://agentgarden.org').replace(/\/$/, '');
     const resourceUrl = `${siteUrl}/api/v1/agents/${encodeURIComponent(agentSnap.id)}/invoke`;
@@ -98,6 +105,8 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
           description: `Pay-per-call invocation of ${agent.name} (${agent.handle})`,
           amountLamports: feeLamports,
           payTo,
+          platformFee,
+          allowGardenWallet: custodialDepositsEnabled(),
         });
         return NextResponse.json(challenge.body, {
           status: 402,
@@ -117,6 +126,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
         targetAgentName: String(agent.name || agentSnap.id),
         payTo,
         amountLamports: feeLamports,
+        platformFee,
       });
       receiptHeaders = buildPaymentReceiptHeaders(receipt);
     }
