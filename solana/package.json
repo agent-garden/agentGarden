@@ -10,11 +10,15 @@
     "@solana/web3.js": "^1.95.8"
   },
   "devDependencies": {
-    "chai": "^4.3.10",
     "@types/chai": "^4.3.11",
     "@types/mocha": "^10.0.10",
+    "chai": "^4.3.10",
     "mocha": "^10.4.0",
     "ts-mocha": "^10.0.0",
     "typescript": "^5.0.0"
+  },
+  "optionalDependencies": {
+    "@ledgerhq/hw-app-solana": "^7.13.0",
+    "@ledgerhq/hw-transport-node-hid": "^6.33.5"
   }
 }
