@@ -1,20 +1,18 @@
 import type {NextConfig} from 'next';
 
-// Security headers for every response. The CSP is deliberately minimal
-// (no framing, no plugins, no <base> hijacking) so it can't break Stripe,
-// Firebase Auth popups or Genkit.
+// Security headers shared by the application routes.
 const securityHeaders = [
   { key: 'Strict-Transport-Security', value: 'max-age=31536000; includeSubDomains' },
   { key: 'X-Frame-Options', value: 'DENY' },
   { key: 'X-Content-Type-Options', value: 'nosniff' },
   { key: 'Referrer-Policy', value: 'strict-origin-when-cross-origin' },
   { key: 'Permissions-Policy', value: 'camera=(), microphone=(), geolocation=(self), payment=(self)' },
-  { key: 'Content-Security-Policy', value: "frame-ancestors 'none'; object-src 'none'; base-uri 'self'" },
 ];
 
-// Keep the candidate separate from the enforcement policy while testing browser flows.
-const reportOnlyCsp = [
+// Inline script blocks support static Next.js hydration. Inline handlers are blocked.
+const contentSecurityPolicy = [
   "default-src 'self'",
+  "frame-ancestors 'none'",
   [
     "script-src 'self' 'unsafe-inline'",
     'https://apis.google.com',
@@ -57,7 +55,7 @@ const nextConfig: NextConfig = {
     return [
       {
         source: '/:path*',
-        headers: [...securityHeaders, { key: 'Content-Security-Policy-Report-Only', value: reportOnlyCsp }],
+        headers: [...securityHeaders, { key: 'Content-Security-Policy', value: contentSecurityPolicy }],
       },
       {
         source: '/',
