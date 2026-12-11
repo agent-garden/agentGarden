@@ -106,7 +106,7 @@ jobs:
           esac
 
       - name: Run OWASP ZAP passive baseline scan against 127.0.0.1:3000
-        uses: zaproxy/action-baseline@v0.14.0
+        uses: zaproxy/action-baseline@v0.15.0
         continue-on-error: true
         with:
           target: 'http://127.0.0.1:3000'
