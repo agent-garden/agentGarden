@@ -38,6 +38,9 @@ jobs:
       - name: TypeScript typecheck
         run: npm run typecheck
 
+      - name: Build Firebase Functions
+        run: npm --prefix functions run build
+
       - name: Run Solana, Crypto, x402/MPP, agent endpoint, Agent Readiness & Fuzz tests
         run: node --test tests/solana.test.mjs tests/crypto.test.mjs tests/x402.test.mjs tests/agent-endpoint.test.mjs tests/agent-readiness.test.mjs tests/fuzz.test.mjs
 
