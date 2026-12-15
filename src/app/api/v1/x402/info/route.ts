@@ -23,7 +23,7 @@ export async function GET() {
       {
         method: 'solana',
         x402_scheme: 'exact',
-        description: `One Solana transaction with two SystemProgram transfers: ${100 - DEFAULT_FEE_BPS / 100}% to the agent’s solana_address and ${DEFAULT_FEE_BPS / 100}% to the treasury (exact amounts in the 402 challenge’s extra.splits). Pass the signature via PAYMENT-SIGNATURE (x402) or Authorization: Payment (MPP). Agent Garden never holds the funds.`,
+        description: `One Solana transaction with two SystemProgram transfers: ${100 - DEFAULT_FEE_BPS / 100}% to the agent’s solana_address and ${DEFAULT_FEE_BPS / 100}% to the treasury (exact amounts in the 402 challenge’s extra.splits). Include extra.memo as an SPL Memo instruction. Return the signature and private extra.nonce via PAYMENT-SIGNATURE (x402) or Authorization: Payment (MPP). Retry failed calls with the same JSON and proof. Agent Garden never holds the funds.`,
       },
       ...(custodialDepositsEnabled() ? [{
         method: 'garden-wallet',

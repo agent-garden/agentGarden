@@ -63,6 +63,12 @@ test('parsePayPerCallHeader parses x402 and MPP headers and rejects malformed/CR
   assert.equal(parsedMpp?.method, 'solana');
   assert.equal(parsedMpp?.txSignature, VALID_SIG);
 
+  const nonce = 'f'.repeat(64);
+  const token = Buffer.from(JSON.stringify({ signature: VALID_SIG, nonce })).toString('base64');
+  const credential = parsePayPerCallHeader({ Authorization: 'Payment ' + token });
+  assert.equal(credential?.nonce, nonce);
+  assert.equal(credential?.txSignature, VALID_SIG);
+
   // MPP Authorization: Payment (garden-wallet)
   const parsedMppWallet = parsePayPerCallHeader({
     Authorization: 'Payment method="garden-wallet", nonce="abc"',

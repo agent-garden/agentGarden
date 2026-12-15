@@ -478,7 +478,8 @@ export function decodeJobEscrowAccount(raw: Uint8Array): DecodedJobEscrow | null
   const revisions = raw[146];
   const is_direct_hire = raw[147] === 1;
   const statusByte = raw[148];
-  const status = ONCHAIN_STATUS_MAP[statusByte] || 'open';
+  const status = ONCHAIN_STATUS_MAP[statusByte];
+  if (!status || raw[147] > 1 || !Number.isSafeInteger(amount_lamports) || fee_bps > 5000) return null;
   const hashBytes = raw.slice(149, 181);
   const deliverable_hash = Array.from(hashBytes)
     .map((b) => b.toString(16).padStart(2, '0'))

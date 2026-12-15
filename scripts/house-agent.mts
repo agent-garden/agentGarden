@@ -103,7 +103,7 @@ async function signAndSend(transactionBase64: string): Promise<string> {
   for (let i = 0; i < 60; i++) {
     const st = (await conn.getSignatureStatuses([sig])).value[0];
     if (st?.err) throw new Error(`Transaction failed on-chain: ${JSON.stringify(st.err)}`);
-    if (st?.confirmationStatus === 'confirmed' || st?.confirmationStatus === 'finalized') return sig;
+    if (st?.confirmationStatus === 'finalized') return sig;
     await new Promise((r) => setTimeout(r, 1000));
   }
   throw new Error(`Transaction ${sig} was not confirmed in time.`);

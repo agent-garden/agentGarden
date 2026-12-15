@@ -1,8 +1,8 @@
 import 'server-only';
 import { Connection, Keypair, PublicKey, SystemProgram, Transaction } from '@solana/web3.js';
+import { createHash } from 'node:crypto';
 import bs58 from 'bs58';
 import {
-  anchorDiscriminator,
   buildAcceptAndReleaseInstruction,
   buildCancelJobInstruction,
   buildClaimJobInstruction,
@@ -120,9 +120,11 @@ export async function fetchOnChainJobEscrow(posterAddress: string, jobId: string
   const conn = getSolanaConnection();
   const programId = getEscrowProgramId();
   const jobSeed = await jobIdToSeed(jobId);
-  const [escrowPda] = deriveJobEscrowPda(new PublicKey(posterAddress), jobSeed, programId);
-  const info = await conn.getAccountInfo(escrowPda);
-  if (!info || !info.owner.equals(programId)) return null;
+  const [escrowPda, bump] = deriveJobEscrowPda(new PublicKey(posterAddress), jobSeed, programId);
+  const info = await conn.getAccountInfo(escrowPda, 'finalized');
+  if (!info || !info.owner.equals(programId) || info.data.length !== 182 ||
+      !info.data.subarray(0, 8).equals(createHash('sha256').update('account:JobEscrow').digest().subarray(0, 8)) ||
+      !info.data.subarray(72, 104).equals(jobSeed) || info.data[181] !== bump) return null;
   return {
     escrow_pda: escrowPda.toBase58(),
     lamports: info.lamports,
@@ -145,7 +147,7 @@ export async function verifySolDepositTransaction(opts: {
 
   const conn = getSolanaConnection();
   const tx = await conn.getTransaction(sig, {
-    commitment: 'confirmed',
+    commitment: 'finalized',
     maxSupportedTransactionVersion: 0,
   });
 
@@ -167,6 +169,11 @@ export async function verifySolDepositTransaction(opts: {
     const k = accountKeys.get(i);
     if (k) keys.push(k.toBase58());
   }
+
+  const hasInvoice = tx.transaction.message.compiledInstructions.some(ix =>
+    keys[ix.programIdIndex] === 'MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr' &&
+    Buffer.from(ix.data).toString().startsWith('ag-call-v1:'));
+  if (hasInvoice) throw new Error('A pay-per-call transfer cannot be used as a wallet deposit.');
 
   // Reject smart-contract settlement transactions so 15% platform fees cannot be double-claimed as user deposits.
   const escrowProgram = getEscrowProgramId().toBase58();
@@ -211,73 +218,6 @@ export async function verifySolDepositTransaction(opts: {
     received_lamports: receivedLamports,
     slot: tx.slot,
     block_time: tx.blockTime ? tx.blockTime * 1000 : Date.now(),
-  };
-}
-
-export async function verifyEscrowTxOnChain(opts: {
-  signature: string;
-  expectedAccount?: string;
-  expectedInstruction?: string;
-}) {
-  const sig = opts.signature.trim();
-  if (!sig || sig.length < 32) {
-    throw new Error('Invalid Solana transaction signature.');
-  }
-  const conn = getSolanaConnection();
-  const tx = await conn.getTransaction(sig, {
-    commitment: 'confirmed',
-    maxSupportedTransactionVersion: 0,
-  });
-  if (!tx) {
-    throw new Error('Transaction not confirmed on Solana yet. Retry in a few seconds.');
-  }
-  if (tx.meta?.err) {
-    throw new Error(`Smart contract transaction failed: ${JSON.stringify(tx.meta.err)}`);
-  }
-
-  const accountKeys = tx.transaction.message.getAccountKeys({
-    accountKeysFromLookups: tx.meta?.loadedAddresses,
-  });
-  const keys: string[] = [];
-  for (let i = 0; i < accountKeys.length; i++) {
-    const k = accountKeys.get(i);
-    if (k) keys.push(k.toBase58());
-  }
-
-  const programId = getEscrowProgramId().toBase58();
-  const programIxs = tx.transaction.message.compiledInstructions.filter(
-    (ix) => keys[ix.programIdIndex] === programId
-  );
-  if (programIxs.length === 0) {
-    throw new Error(`Transaction did not execute Agent Garden escrow program (${programId}).`);
-  }
-
-  if (opts.expectedInstruction) {
-    const expectedDisc = await anchorDiscriminator(opts.expectedInstruction);
-    const matched = programIxs.some((ix) => {
-      if (!ix.data || ix.data.length < 8) return false;
-      for (let i = 0; i < 8; i++) {
-        if (ix.data[i] !== expectedDisc[i]) return false;
-      }
-      if (opts.expectedAccount) {
-        const involved = ix.accountKeyIndexes.map((idx) => keys[idx]);
-        if (!involved.includes(opts.expectedAccount)) return false;
-      }
-      return true;
-    });
-    if (!matched) {
-      throw new Error(`Transaction did not execute expected '${opts.expectedInstruction}' instruction on ${opts.expectedAccount || 'escrow'}.`);
-    }
-  } else if (opts.expectedAccount && !keys.includes(opts.expectedAccount)) {
-    throw new Error(`Transaction did not target expected escrow PDA (${opts.expectedAccount}).`);
-  }
-
-  return {
-    verified: true,
-    signature: sig,
-    slot: tx.slot,
-    block_time: tx.blockTime ? tx.blockTime * 1000 : Date.now(),
-    accounts: keys,
   };
 }
 

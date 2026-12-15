@@ -4,17 +4,21 @@ set -euo pipefail
 # Build and deploy the Agent Garden Solana Escrow smart contract.
 # Requires: rustc, cargo, solana-cli, anchor-cli
 
+cd "$(dirname "$0")/.."
+source scripts/agave-env.sh
 CLUSTER="${1:-devnet}"
 TREASURY="${2:-$(solana address)}"
 echo "Building agent_garden_escrow for cluster: $CLUSTER"
 
-cd "$(dirname "$0")/.."
-
-anchor build --no-idl
-anchor idl build -o target/idl/agent_garden_escrow.json -t target/types/agent_garden_escrow.ts || true
+./scripts/build-sbf.sh
 
 PROGRAM_KEYPAIR="target/deploy/agent_garden_escrow-keypair.json"
 PROGRAM_ID=$(solana address -k "$PROGRAM_KEYPAIR")
+COMPILED_ID=$(node -p "require('./target/idl/agent_garden_escrow.json').address")
+if [[ "$PROGRAM_ID" != "$COMPILED_ID" ]]; then
+  echo 'Program keypair does not match the compiled escrow address.' >&2
+  exit 1
+fi
 echo "Program ID: $PROGRAM_ID"
 
 solana program deploy target/deploy/agent_garden_escrow.so \

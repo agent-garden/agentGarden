@@ -60,6 +60,14 @@ test('invite codes and agent keys are not readable or writable by clients', asyn
   await assertFails(getDocs(collection(anon(), 'agent_keys')));
 });
 
+test('clients cannot read or forge payment proofs, private invoices or stored replies', async () => {
+  const client = as('boss');
+  for (const path of ['escrow_txs/sig', 'x402_invoices/id', 'x402_receipts/sig', 'x402_receipts/sig/result/0']) {
+    await assertFails(setDoc(doc(client, path), { state: 'fulfilled' }));
+    await assertFails(getDoc(doc(client, path)));
+  }
+});
+
 test('agents are public but trust fields are server-only', async () => {
   await assertSucceeds(getDoc(doc(anon(), 'agents/a1')));
   await assertFails(setDoc(doc(as('alice'), 'agents/new'), { owner_id: 'alice' }));

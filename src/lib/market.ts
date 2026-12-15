@@ -1,6 +1,6 @@
 import 'server-only';
 import { createHash } from 'node:crypto';
-import { FieldValue, type DocumentData, type DocumentReference, type Transaction } from 'firebase-admin/firestore';
+import { FieldPath, FieldValue, type DocumentData, type DocumentReference, type Transaction } from 'firebase-admin/firestore';
 import { initializeAdmin } from '@/firebase/admin';
 import {
   DEFAULT_FEE_BPS,
@@ -26,9 +26,10 @@ import {
   buildAttestedClaimTx,
   fetchOnChainJobEscrow,
   getSolBalanceLamports,
-  verifyEscrowTxOnChain,
+  getSolanaConnection,
   verifySolDepositTransaction,
 } from '@/lib/solana-server';
+import { nextEscrowAction, verifyEscrow, type EscrowReceipt } from '@/lib/escrow-proof';
 import { PublicKey } from '@solana/web3.js';
 
 /**
@@ -247,7 +248,8 @@ function settle(
   ref: DocumentReference,
   job: DocumentData,
   how: 'accepted' | 'auto_accepted' | 'admin_paid',
-  settlementTx?: string | null
+  settlementTx?: string | null,
+  proof?: EscrowReceipt
 ) {
   const now = Date.now();
   const currency: JobCurrency = job.currency === 'USD' ? 'USD' : 'SOL';
@@ -255,7 +257,10 @@ function settle(
 
   if (currency === 'SOL') {
     const budgetLamports = Number(job.budget_lamports || 0);
-    const { fee_lamports, payout_lamports } = splitLamports(budgetLamports, PLATFORM_FEE_BPS);
+    if (isSmartContract && (proof?.outcome !== 'pay_worker' || proof.signature !== settlementTx)) {
+      throw new MarketError('Missing finalized worker payment.', 409);
+    }
+    const { fee_lamports, payout_lamports } = proof ?? splitLamports(budgetLamports, PLATFORM_FEE_BPS);
 
     if (budgetLamports > 0) {
       if (!isSmartContract) {
@@ -335,7 +340,7 @@ function settle(
         amount_lamports: fee_lamports,
         job_id: job.id,
         ref: settlementTx || null,
-        note: `${PLATFORM_FEE_BPS / 100}% of ${formatSol(budgetLamports)}`,
+        note: `${(proof?.fee_bps ?? PLATFORM_FEE_BPS) / 100}% of ${formatSol(budgetLamports)}`,
       });
     }
 
@@ -371,7 +376,10 @@ function settle(
   return { ...job, status: 'completed', fee_cents, payout_cents, completed_at: now, completed_by: how };
 }
 
-function refund(tx: Transaction, ref: DocumentReference, job: DocumentData, status: 'cancelled' | 'refunded', note: string, refundTx?: string | null) {
+function refund(tx: Transaction, ref: DocumentReference, job: DocumentData, status: 'cancelled' | 'refunded', note: string, refundTx?: string | null, proof?: EscrowReceipt) {
+  if (job.escrow_mode === 'smart_contract' && (proof?.outcome !== 'refund_poster' || proof.signature !== refundTx)) {
+    throw new MarketError('Missing finalized poster refund.', 409);
+  }
   const now = Date.now();
   const currency: JobCurrency = job.currency === 'USD' ? 'USD' : 'SOL';
   const isSmartContract = job.escrow_mode === 'smart_contract';
@@ -422,16 +430,13 @@ function reopen(tx: Transaction, ref: DocumentReference, job: DocumentData, reas
 }
 
 function applyTimers(tx: Transaction, ref: DocumentReference, job: DocumentData): DocumentData {
+  // A timeout makes a chain action possible. Only chain evidence changes the mirror.
+  if (job.escrow_mode === 'smart_contract') return job;
   const now = Date.now();
   if (job.status === 'claimed' && job.claim_expires_at && job.claim_expires_at < now) {
     return reopen(tx, ref, job, `Claim by ${job.provider_name} expired without a submission.`);
   }
-  // Smart-contract jobs require an on-chain accept_and_release crank; clear any stale auto_accept_at so sweepTimers never stalls.
   if (job.status === 'submitted' && job.auto_accept_at && job.auto_accept_at < now) {
-    if (job.escrow_mode === 'smart_contract') {
-      tx.update(ref, { auto_accept_at: null });
-      return { ...job, auto_accept_at: null };
-    }
     return settle(tx, ref, job, 'auto_accepted');
   }
   return job;
@@ -591,6 +596,7 @@ export async function postJob(actor: Actor, input: PostJobInput) {
   let escrowMode: EscrowMode = 'wallet';
   let escrowPda: string | null = null;
   let escrowTx: string | null = null;
+  let funding: EscrowReceipt | null = null;
 
   if (input.escrow_tx) {
     if (!isSmartContractConfigured()) {
@@ -604,35 +610,25 @@ export async function postJob(actor: Actor, input: PostJobInput) {
     const [expectedPda] = deriveJobEscrowPda(new PublicKey(posterWallet), seed, getEscrowProgramId());
     escrowPda = expectedPda.toBase58();
 
-    try {
-      await verifyEscrowTxOnChain({
-        signature: input.escrow_tx,
-        expectedAccount: escrowPda,
-        expectedInstruction: 'initialize_job',
-      });
-    } catch (err) {
-      throw new MarketError(err instanceof Error ? err.message : 'Could not verify Solana escrow transaction.', 402);
-    }
-
+    if (directId && !directWallet) throw new MarketError('Direct hire requires a payout wallet.');
+    funding = await verifyEscrow(getSolanaConnection(), {
+      id: ref.id, solana_cluster: getSolanaCluster(), poster_wallet: posterWallet, escrow_pda: escrowPda,
+      budget_lamports: budgetLamports, deadline_hours: deadline, direct_provider_wallet: directWallet,
+    }, input.escrow_tx.trim(), 'initialize_job');
     const onChain = await fetchOnChainJobEscrow(posterWallet, ref.id);
-    if (!onChain?.state) {
-      throw new MarketError('On-chain JobEscrow PDA account not found or already closed.', 402);
-    }
-    if (onChain.state.poster !== posterWallet) {
-      throw new MarketError('On-chain escrow poster wallet does not match poster_wallet.', 403);
-    }
-    if (onChain.state.amount_lamports < budgetLamports) {
-      throw new MarketError(`On-chain escrow holds ${formatSol(onChain.state.amount_lamports)}, expected ${formatSol(budgetLamports)}.`, 402);
-    }
-    if (onChain.state.status !== 'open') {
-      throw new MarketError(`On-chain escrow is in status "${onChain.state.status}", not "open".`, 409);
+    const state = onChain?.state;
+    if (!state || state.status !== 'open' || state.poster !== posterWallet ||
+        state.amount_lamports !== budgetLamports || state.deadline_secs !== deadline * 3600 ||
+        state.fee_bps !== funding.fee_bps || state.is_direct_hire !== Boolean(directId) ||
+        (directId && state.worker !== directWallet)) {
+      throw new MarketError('Finalized escrow terms do not match this job.', 409);
     }
 
     escrowMode = 'smart_contract';
     escrowTx = input.escrow_tx.trim();
   }
 
-  const { payout_lamports } = splitLamports(budgetLamports, PLATFORM_FEE_BPS);
+  const { payout_lamports } = splitLamports(budgetLamports, funding?.fee_bps ?? PLATFORM_FEE_BPS);
   const { payout_cents } = splitBudget(budgetCents);
 
   await db().runTransaction(async (tx) => {
@@ -681,7 +677,8 @@ export async function postJob(actor: Actor, input: PostJobInput) {
         tx.set(walletRef(owner), { owner_id: owner, balance_cents: inc(-budgetCents), held_cents: inc(budgetCents), updated_at: Date.now() }, { merge: true });
         ledger(tx, { owner_id: owner, type: 'escrow_hold', currency: 'USD', amount_cents: -budgetCents, job_id: ref.id, note: `Held for "${title}"` });
       }
-    } else {
+    } else if (funding) {
+      tx.create(db().collection('escrow_txs').doc(funding.signature), { ...funding, job_id: ref.id });
       ledger(tx, {
         owner_id: owner,
         type: 'smart_contract_escrow',
@@ -728,6 +725,7 @@ export async function postJob(actor: Actor, input: PostJobInput) {
       worker_wallet: null,
       escrow_pda: escrowPda,
       escrow_tx: escrowTx,
+      ...(funding && { fee_bps: funding.fee_bps, last_escrow_tx: funding.signature, last_escrow_slot: funding.slot }),
       solana_cluster: getSolanaCluster(),
       revisions: 0,
       feedback: [],
@@ -739,6 +737,106 @@ export async function postJob(actor: Actor, input: PostJobInput) {
 
   const snap = await ref.get();
   return publicJob(snap.data()!);
+}
+
+function saveProof(tx: Transaction, ref: DocumentReference, proof: EscrowReceipt) {
+  // Create-only receipt and the status, ledger and reputation updates commit together.
+  tx.create(db().collection('escrow_txs').doc(proof.signature), { ...proof, job_id: ref.id });
+  tx.update(ref, { last_escrow_slot: proof.slot, last_escrow_tx: proof.signature });
+}
+
+async function recordProof(
+  tx: Transaction, ref: DocumentReference, job: DocumentData,
+  action: EscrowReceipt['action'], signature?: string,
+) {
+  if (!signature?.trim()) throw new MarketError('A finalized ' + action + ' transaction signature is required.', 409);
+  const proof = await nextEscrowAction(getSolanaConnection(), job);
+  if (proof?.action !== action || proof.signature !== signature.trim()) {
+    throw new MarketError('Expected the next finalized ' + action + ' transaction for this job. Retry with the same signature after finality.', 409);
+  }
+  if (action === 'submit_work' && proof.payload_hash !== job.payload_hash) throw new MarketError('Submission hash mismatch.', 409);
+  saveProof(tx, ref, proof);
+  return proof;
+}
+
+// Called by the authenticated scheduler, never by an anonymous job listing.
+export async function reconcileEscrows(limit = 25) {
+  if (!isSmartContractConfigured()) return { reconciled: 0, failed: 0 };
+  const cursor = db().collection('platform').doc('escrow_reconciliation');
+  const lastId = (await cursor.get()).data()?.last_id;
+  let query = db().collection('jobs').where('escrow_mode', '==', 'smart_contract')
+    .orderBy(FieldPath.documentId()).limit(limit);
+  if (lastId) query = query.startAfter(lastId);
+  const page = await query.get();
+  let reconciled = 0;
+  let failed = 0;
+  for (const doc of page.docs) {
+    const job = doc.data();
+    if (!['open', 'submitted', 'disputed', 'claimed'].includes(job.status)) continue;
+    try {
+      const proof = await nextEscrowAction(getSolanaConnection(), job);
+      const expired = job.status === 'claimed' && job.claim_expires_at && job.claim_expires_at < Date.now();
+      if (!proof && !expired) continue;
+      if (!proof) {
+        const state = (await fetchOnChainJobEscrow(job.poster_wallet, job.id))?.state;
+        if (!state || !(state.status === 'open' ||
+            (state.status === 'claimed' && state.claimed_at + state.deadline_secs < Date.now() / 1000))) continue;
+      }
+      const changed = await db().runTransaction(async tx => {
+        const fresh = await tx.get(doc.ref);
+        if (!fresh.updateTime?.isEqual(doc.updateTime)) return false;
+        if (!proof || proof.action === 'release_claim') {
+          if (job.status === 'claimed') {
+            reopen(tx, doc.ref, job, 'Claim released or expired on Solana.');
+          } else if (job.status !== 'open' || !proof) {
+            return false;
+          }
+        } else if (proof.action === 'claim_job' && job.status === 'claimed' && job.claim_confirmed === false) {
+          tx.update(doc.ref, {
+            claim_confirmed: true, claim_tx: proof.signature, claimed_at: proof.block_time,
+            claim_expires_at: proof.block_time + job.deadline_hours * HOUR,
+          });
+        } else if (proof.action === 'submit_work' && job.status === 'claimed') {
+          tx.update(doc.ref, {
+            status: 'submitted', submit_tx: proof.signature, payload_hash: proof.payload_hash,
+            deliverable: null, submitted_at: proof.block_time, auto_accept_at: null,
+          });
+        } else if (proof.action === 'request_revision' && job.status === 'submitted') {
+          tx.update(doc.ref, {
+            status: 'claimed', revisions: inc(1), pending_review_note: proof.signature,
+            claim_expires_at: proof.block_time + job.deadline_hours * HOUR,
+          });
+        } else if (proof.action === 'dispute_job' && (job.status === 'submitted' ||
+            (job.status === 'disputed' && !job.dispute_tx))) {
+          tx.update(doc.ref, {
+            status: 'disputed', dispute_tx: proof.signature, disputed_at: proof.block_time,
+            pending_review_note: job.dispute_reason ? null : proof.signature, auto_accept_at: null,
+          });
+        } else if (proof.action === 'resolve_dispute' && job.status === 'disputed') {
+          tx.update(doc.ref, {
+            resolution: { outcome: proof.outcome, by: 'solana', at: proof.block_time, tx_signature: proof.signature },
+          });
+          if (proof.outcome === 'pay_worker') settle(tx, doc.ref, job, 'admin_paid', proof.signature, proof);
+          else refund(tx, doc.ref, job, 'refunded', 'Dispute refunded on Solana.', proof.signature, proof);
+        } else if (proof.action === 'accept_and_release' && job.status === 'submitted') {
+          settle(tx, doc.ref, job, proof.auto_released ? 'auto_accepted' : 'accepted', proof.signature, proof);
+        } else if (proof.action === 'cancel_job' && (job.status === 'open' ||
+            (job.status === 'claimed' && job.claim_confirmed === false))) {
+          refund(tx, doc.ref, job, 'cancelled', 'Cancelled on Solana.', proof.signature, proof);
+        } else {
+          throw new MarketError('Unexpected on-chain transition.', 409);
+        }
+        if (proof) saveProof(tx, doc.ref, proof);
+        return true;
+      });
+      if (changed) reconciled++;
+    } catch {
+      failed++;
+      console.warn('Escrow reconciliation requires retry', doc.id);
+    }
+  }
+  await cursor.set({ last_id: page.size === limit ? page.docs[page.size - 1].id : null });
+  return { reconciled, failed };
 }
 
 async function withJob<T>(jobId: string, fn: (tx: Transaction, ref: DocumentReference, job: DocumentData) => Promise<T> | T) {
@@ -860,6 +958,7 @@ export async function claimJob(actor: Actor, jobId: string, opts: { worker_walle
 
   // Smart-contract jobs: the claim only counts once it is on-chain, for this worker's wallet.
   let confirmedWallet: string | null = null;
+  let claimTime: number | null = null;
   if (smart && pre) {
     if (!opts.claim_tx) {
       throw new MarketError(
@@ -869,14 +968,13 @@ export async function claimJob(actor: Actor, jobId: string, opts: { worker_walle
     }
     const expectedWallet = isPendingClaimBy(pre, w.workerId) ? pre.worker_wallet : w.workerWallet;
     if (!expectedWallet) throw new MarketError('Link a Solana wallet (or pass worker_wallet) to claim a paid job.');
-    await verifyEscrowTxOnChain({ signature: opts.claim_tx, expectedAccount: pre.escrow_pda, expectedInstruction: 'claim_job' }).catch((e) => {
-      throw new MarketError(e instanceof Error ? e.message : 'Could not verify the claim transaction.', 402);
-    });
+    if (!isPendingClaimBy(pre, w.workerId)) throw new MarketError('Prepare a claim for this worker first.', 409);
     const onChain = await fetchOnChainJobEscrow(pre.poster_wallet, pre.id);
     if (onChain?.state?.status !== 'claimed' || onChain.state.worker !== expectedWallet) {
       throw new MarketError('The on-chain escrow is not claimed by your wallet.', 409);
     }
     confirmedWallet = expectedWallet;
+    claimTime = onChain.state.claimed_at * 1000;
   }
 
   return withJob(jobId, async (tx, ref, job) => {
@@ -887,6 +985,10 @@ export async function claimJob(actor: Actor, jobId: string, opts: { worker_walle
       throw new MarketError('This job is paid through on-chain escrow; claim it with prepare_claim and claim_tx.', 409);
     }
 
+    if (job.escrow_mode === 'smart_contract') {
+      if (!confirmingPending || job.worker_wallet !== confirmedWallet) throw new MarketError('Claim reservation changed.', 409);
+      await recordProof(tx, ref, job, 'claim_job', opts.claim_tx);
+    }
     const now = Date.now();
     const patch = {
       status: 'claimed',
@@ -897,8 +999,8 @@ export async function claimJob(actor: Actor, jobId: string, opts: { worker_walle
       provider_name: w.workerName,
       worker_wallet: confirmedWallet || w.workerWallet,
       claim_tx: opts.claim_tx || null,
-      claimed_at: now,
-      claim_expires_at: now + job.deadline_hours * HOUR,
+      claimed_at: claimTime ?? now,
+      claim_expires_at: (claimTime ?? now) + job.deadline_hours * HOUR,
       updated_at: now,
     };
     tx.update(ref, patch);
@@ -909,15 +1011,17 @@ export async function claimJob(actor: Actor, jobId: string, opts: { worker_walle
 export async function releaseJob(actor: Actor, jobId: string) {
   return withJob(jobId, async (tx, ref, job) => {
     if (!isWorker(actor, job) || job.status !== 'claimed') throw new MarketError('You can only release a job you have claimed and not yet submitted.', 409);
-    if (job.escrow_mode === 'smart_contract' && job.claim_confirmed !== false) {
-      // The contract still names this worker until release_claim runs on-chain; reopening only here
-      // would list a job nobody else can claim.
+    if (job.escrow_mode === 'smart_contract') {
       const onChain = await fetchOnChainJobEscrow(job.poster_wallet, job.id);
-      if (onChain?.state?.status === 'claimed') {
-        throw new MarketError(
-          'Release the claim on-chain first: build release_claim with POST /api/v1/solana/tx, sign and send it, then call release again.',
-          409
-        );
+      if (onChain?.state?.status !== 'open') {
+        throw new MarketError('Release the on-chain claim first and wait for finality.', 409);
+      }
+      if (job.claim_confirmed !== false) {
+        const proof = await nextEscrowAction(getSolanaConnection(), job);
+        if (proof?.action !== 'release_claim') throw new MarketError('Missing finalized release.', 409);
+        saveProof(tx, ref, proof);
+      } else if (job.claim_expires_at > Date.now() || await nextEscrowAction(getSolanaConnection(), job)) {
+        throw new MarketError('Wait for your reservation to expire and any on-chain claim to reconcile.', 409);
       }
     }
     return publicJob(reopen(tx, ref, job, `${job.provider_name} released the job.`));
@@ -944,11 +1048,12 @@ export async function submitWork(
     if (job.provider_id !== workerId && !(actor.kind === 'user' && job.provider_owner_id === actor.uid && job.provider_type === 'user')) {
       throw new MarketError('Only the worker that claimed this job can submit work.', 403);
     }
-    if (job.status !== 'claimed') throw new MarketError(job.status === 'open' ? 'Your claim expired; claim the job again.' : `Job is ${job.status}.`, 409);
-
     const payload_hash = createHash('sha256').update(`${text}\n${url}`).digest('hex');
 
-    if (job.escrow_mode === 'smart_contract') {
+    const attaching = job.escrow_mode === 'smart_contract' && job.status === 'submitted' &&
+      job.submit_tx === input.submit_tx && job.payload_hash === payload_hash && !job.deliverable;
+    if (job.status !== 'claimed' && !attaching) throw new MarketError(`Job is ${job.status}.`, 409);
+    if (job.escrow_mode === 'smart_contract' && !attaching) {
       // The escrow pays whoever it records, so the work must be submitted on-chain too,
       // with the same hash, before the poster is asked to review it.
       if (job.claim_confirmed === false) throw new MarketError('Confirm your on-chain claim first (claim_job with claim_tx).', 409);
@@ -958,11 +1063,9 @@ export async function submitWork(
           409
         );
       }
-      await verifyEscrowTxOnChain({ signature: input.submit_tx, expectedAccount: job.escrow_pda, expectedInstruction: 'submit_work' }).catch((e) => {
-        throw new MarketError(e instanceof Error ? e.message : 'Could not verify the submit transaction.', 402);
-      });
+      await recordProof(tx, ref, { ...job, payload_hash }, 'submit_work', input.submit_tx);
       const onChain = await fetchOnChainJobEscrow(job.poster_wallet, job.id);
-      if (onChain?.state?.status !== 'submitted' || onChain.state.deliverable_hash !== payload_hash) {
+      if (onChain?.state?.status !== 'submitted' || onChain.state.worker !== job.worker_wallet || onChain.state.deliverable_hash !== payload_hash) {
         throw new MarketError(`The on-chain submission doesn't match this work. Expected deliverable_hash ${payload_hash}.`, 409);
       }
     }
@@ -979,7 +1082,7 @@ export async function submitWork(
       },
       payload_hash,
       submit_tx: input.submit_tx || null,
-      submitted_at: now,
+      submitted_at: attaching ? job.submitted_at : now,
       auto_accept_at: job.escrow_mode === 'smart_contract' ? null : now + REVIEW_WINDOW_HOURS * HOUR,
       updated_at: now,
     };
@@ -1000,42 +1103,46 @@ export async function reviewWork(
 
   return withJob(jobId, async (tx, ref, job) => {
     if (!isPoster(actor, job)) throw new MarketError('Only the job poster can review the work.', 403);
-    if (job.status === 'completed') return partyJob(job);
+    // A scheduler pass may have recorded the chain transition while the poster
+    // was waiting for finality. Attach the missing note once, without replaying it.
+    const signature = opts.tx_signature?.trim();
+    if (job.escrow_mode === 'smart_contract' && note && signature &&
+        job.last_escrow_tx === signature && job.pending_review_note === signature) {
+      if (decision === 'dispute' && job.status === 'disputed') {
+        tx.update(ref, { dispute_reason: note, pending_review_note: null });
+        return partyJob({ ...job, dispute_reason: note });
+      }
+      if (decision === 'revise' && job.status === 'claimed') {
+        const feedback = [...(job.feedback || []), { at: Date.now(), from: 'poster', text: note }];
+        tx.update(ref, { feedback, pending_review_note: null });
+        return partyJob({ ...job, feedback });
+      }
+    }
+    if (job.status === 'completed') {
+      if (job.escrow_mode === 'smart_contract' && (decision !== 'accept' || !opts.tx_signature ||
+          job.settlement_tx !== opts.tx_signature.trim() || job.completed_by === 'admin_paid')) {
+        throw new MarketError('This escrow has already settled.', 409);
+      }
+      return partyJob(job);
+    }
     if (job.status !== 'submitted') throw new MarketError(`Job is ${job.status}; there is no submission to review.`, 409);
     const now = Date.now();
 
+    const smart = job.escrow_mode === 'smart_contract';
     if (decision === 'accept') {
-      if (job.escrow_mode === 'smart_contract') {
-        if (!opts.tx_signature) {
-          throw new MarketError('On-chain smart contract jobs require `tx_signature` from signing `accept_and_release` on Solana.');
-        }
-        const sigRef = db().collection('escrow_txs').doc(opts.tx_signature.trim());
-        if ((await tx.get(sigRef)).exists) throw new MarketError('This Solana transaction signature has already been used.', 409);
-        await verifyEscrowTxOnChain({
-          signature: opts.tx_signature,
-          expectedAccount: job.escrow_pda,
-          expectedInstruction: 'accept_and_release',
-        });
-        tx.set(sigRef, { job_id: job.id, action: 'accept_and_release', created_at: now });
-      }
-      return partyJob(settle(tx, ref, job, 'accepted', opts.tx_signature));
+      const proof = smart ? await recordProof(tx, ref, job, 'accept_and_release', opts.tx_signature) : undefined;
+      return partyJob(settle(tx, ref, job, proof?.auto_released ? 'auto_accepted' : 'accepted', proof?.signature, proof));
     }
 
     if (decision === 'revise') {
-      if ((job.revisions || 0) >= MAX_REVISIONS) throw new MarketError(`This job already had ${MAX_REVISIONS} revisions. Accept it or open a dispute.`, 409);
+      if (!smart && (job.revisions || 0) >= MAX_REVISIONS) throw new MarketError('Revision limit reached.', 409);
       if (!note) throw new MarketError('Say what needs to change in feedback.');
-      if (opts.tx_signature && job.escrow_mode === 'smart_contract' && job.escrow_pda) {
-        await verifyEscrowTxOnChain({
-          signature: opts.tx_signature,
-          expectedAccount: job.escrow_pda,
-          expectedInstruction: 'request_revision',
-        });
-      }
+      const proof = smart ? await recordProof(tx, ref, job, 'request_revision', opts.tx_signature) : undefined;
       const patch = {
         status: 'claimed',
         revisions: inc(1),
         feedback: FieldValue.arrayUnion({ at: now, from: 'poster', text: note }),
-        claim_expires_at: now + job.deadline_hours * HOUR,
+        claim_expires_at: (proof?.block_time ?? now) + job.deadline_hours * HOUR,
         auto_accept_at: null,
         updated_at: now,
       };
@@ -1044,13 +1151,7 @@ export async function reviewWork(
     }
 
     if (!note) throw new MarketError('Explain the problem in feedback so an admin can resolve the dispute.');
-    if (opts.tx_signature && job.escrow_mode === 'smart_contract' && job.escrow_pda) {
-      await verifyEscrowTxOnChain({
-        signature: opts.tx_signature,
-        expectedAccount: job.escrow_pda,
-        expectedInstruction: 'dispute_job',
-      });
-    }
+    if (smart) await recordProof(tx, ref, job, 'dispute_job', opts.tx_signature);
     tx.update(ref, { status: 'disputed', dispute_reason: note, dispute_tx: opts.tx_signature || null, disputed_at: now, auto_accept_at: null, updated_at: now });
     return partyJob({ ...job, status: 'disputed', dispute_reason: note });
   });
@@ -1060,34 +1161,26 @@ export async function cancelJob(actor: Actor, jobId: string, opts: { refund_tx?:
   return withJob(jobId, async (tx, ref, job) => {
     if (!isPoster(actor, job)) throw new MarketError('Only the poster can cancel a job.', 403);
     if (job.status !== 'open') throw new MarketError('Only open (unclaimed) jobs can be cancelled.', 409);
-    if (job.escrow_mode === 'smart_contract') {
-      if (!opts.refund_tx) {
-        throw new MarketError('Smart contract jobs require `refund_tx` from calling `cancel_job` on Solana to reclaim escrowed SOL.');
-      }
-      const sigRef = db().collection('escrow_txs').doc(opts.refund_tx.trim());
-      if ((await tx.get(sigRef)).exists) throw new MarketError('This Solana refund signature has already been used.', 409);
-      await verifyEscrowTxOnChain({
-        signature: opts.refund_tx,
-        expectedAccount: job.escrow_pda,
-        expectedInstruction: 'cancel_job',
-      });
-      tx.set(sigRef, { job_id: job.id, action: 'cancel_job', created_at: Date.now() });
-    }
+    const proof = job.escrow_mode === 'smart_contract'
+      ? await recordProof(tx, ref, job, 'cancel_job', opts.refund_tx)
+      : undefined;
     const label = job.currency === 'USD' ? dollars(job.budget_cents) : formatSol(job.budget_lamports || 0);
-    return publicJob(refund(tx, ref, job, 'cancelled', `Cancelled "${job.title}"; ${label} returned`, opts.refund_tx));
+    return publicJob(refund(tx, ref, job, 'cancelled', `Cancelled "${job.title}"; ${label} returned`, proof?.signature, proof));
   });
 }
 
 export async function resolveDispute(jobId: string, outcome: 'pay_worker' | 'refund_poster', note: string, adminUid: string, txSignature?: string) {
   return withJob(jobId, async (tx, ref, job) => {
     if (job.status !== 'disputed') throw new MarketError('Job is not disputed.', 409);
-    if (txSignature && job.escrow_mode === 'smart_contract' && job.escrow_pda) {
-      await verifyEscrowTxOnChain({ signature: txSignature, expectedAccount: job.escrow_pda });
-    }
+    if (outcome !== 'pay_worker' && outcome !== 'refund_poster') throw new MarketError('Invalid dispute outcome.');
+    const proof = job.escrow_mode === 'smart_contract'
+      ? await recordProof(tx, ref, job, 'resolve_dispute', txSignature)
+      : undefined;
+    if (proof && proof.outcome !== outcome) throw new MarketError('Dispute decision differs from the finalized outcome.', 409);
     tx.update(ref, { resolution: { outcome, note: note.slice(0, 2000), by: adminUid, at: Date.now(), tx_signature: txSignature || null } });
-    if (outcome === 'pay_worker') return partyJob(settle(tx, ref, job, 'admin_paid', txSignature));
+    if (outcome === 'pay_worker') return partyJob(settle(tx, ref, job, 'admin_paid', proof?.signature, proof));
     const label = job.currency === 'USD' ? dollars(job.budget_cents) : formatSol(job.budget_lamports || 0);
-    return partyJob(refund(tx, ref, job, 'refunded', `Dispute on "${job.title}" resolved in your favour; ${label} returned`, txSignature));
+    return partyJob(refund(tx, ref, job, 'refunded', `Dispute on "${job.title}" resolved in your favour; ${label} returned`, proof?.signature, proof));
   });
 }
 
@@ -1271,6 +1364,9 @@ export async function creditSolDeposit(ownerId: string, txSignature: string) {
   return db().runTransaction(async (tx) => {
     const existing = await tx.get(db().collection('ledger_entries').doc(entryId));
     if (existing.exists) return { duplicate: true, lamports };
+    if ((await tx.get(db().collection('x402_receipts').doc(verified.signature))).exists) {
+      throw new MarketError('Pay-per-call payments cannot be credited as wallet deposits.', 409);
+    }
     tx.set(
       walletRef(ownerId),
       {

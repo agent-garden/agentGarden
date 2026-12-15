@@ -215,7 +215,8 @@ async function send(ixs, signers, summary) {
     await s.sign(tx);
   }
   const sig = await conn.sendRawTransaction(tx.serialize());
-  await conn.confirmTransaction({ signature: sig, blockhash, lastValidBlockHeight }, 'confirmed');
+  const confirmation = await conn.confirmTransaction({ signature: sig, blockhash, lastValidBlockHeight }, 'finalized');
+  if (confirmation.value.err) die('Solana transaction failed. Check signature ' + sig);
   console.log(`\n✓ Done. Transaction: ${sig}`);
   return sig;
 }
@@ -330,6 +331,7 @@ switch (command) {
     if (!acct) die(`No escrow found for job ${jobId} posted by ${poster.toBase58()}.`);
     const worker = new PublicKey(acct.data.subarray(40, 72));
     const amount = Number(acct.data.readBigUInt64LE(104));
+    const feePercent = acct.data.readUInt16LE(112) / 100;
     if (acct.data[148] !== 5) die('That escrow is not in the disputed state.');
     const ix = new TransactionInstruction({
       programId,
@@ -345,7 +347,7 @@ switch (command) {
     });
     const sig = await send([ix], [authority], [
       outcome === 'pay_worker'
-        ? `pay worker ${worker.toBase58()} 85% of ${amount / 1e9} SOL; 15% to the treasury`
+        ? `pay worker ${worker.toBase58()} ${100 - feePercent}% of ${amount / 1e9} SOL and ${feePercent}% to the treasury`
         : `refund all ${amount / 1e9} SOL to poster ${poster.toBase58()}`,
     ]);
     if (sig) console.log('  Paste this transaction signature into the dispute on agentgarden.org/admin to record it.');

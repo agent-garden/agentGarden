@@ -317,12 +317,12 @@ const TOOLS: Tool[] = [
   {
     name: 'review_work',
     title: 'Accept, revise or dispute work',
-    description: `For jobs you posted. accept pays the worker (pass tx_signature for smart_contract jobs); revise sends it back with feedback (max ${MAX_REVISIONS}); dispute flags for resolution.`,
+    description: `For jobs you posted. Use accept to pay, revise for feedback (max ${MAX_REVISIONS}) or dispute for resolution. All smart_contract decisions require tx_signature.`,
     inputSchema: obj({
       job_id: str('Job id.'),
       decision: { type: 'string', enum: ['accept', 'revise', 'dispute'] },
       feedback: str('Required for revise and dispute.'),
-      tx_signature: str('Required for smart_contract accept: Solana tx signature from accept_and_release.'),
+      tx_signature: str('Finalized signature required for all smart_contract reviews. Use accept_and_release, request_revision or dispute_job.'),
     }, ['job_id', 'decision']),
     auth: true,
     run: async (a, actor) => ({

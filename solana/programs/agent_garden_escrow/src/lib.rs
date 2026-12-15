@@ -77,8 +77,7 @@ pub mod agent_garden_escrow {
                 top_up,
             )?;
         }
-        #[allow(deprecated)]
-        config_info.realloc(PlatformConfig::LEN, true)?;
+        config_info.resize(PlatformConfig::LEN)?;
         let mut data = config_info.try_borrow_mut_data()?;
         let base = PlatformConfig::LEN_V1;
         data[base..base + 32].copy_from_slice(attestor.as_ref());
@@ -432,6 +431,15 @@ pub struct InitializePlatform<'info> {
     #[account(mut)]
     pub authority: Signer<'info>,
     pub system_program: Program<'info, System>,
+    // Only this program's loader-owned ProgramData can authorize first setup.
+    #[account(
+        seeds = [crate::ID.as_ref()],
+        bump,
+        seeds::program = anchor_lang::solana_program::bpf_loader_upgradeable::ID,
+        constraint = program_data.upgrade_authority_address == Some(authority.key())
+            @ EscrowError::UnauthorizedInitializer
+    )]
+    pub program_data: Account<'info, ProgramData>,
 }
 
 #[derive(Accounts)]

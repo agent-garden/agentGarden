@@ -24,6 +24,7 @@ export default function AdminMoneyPage() {
   const [who, setWho] = useState('');
   const [amountSol, setAmountSol] = useState('');
   const [note, setNote] = useState('');
+  const [signatures, setSignatures] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState(false);
 
   const load = useCallback(async () => {
@@ -121,9 +122,21 @@ export default function AdminMoneyPage() {
                 <p className="text-sm"><strong>Complaint:</strong> {j.dispute_reason}</p>
                 {j.deliverable?.text && <pre className="text-xs whitespace-pre-wrap break-words max-h-60 overflow-y-auto bg-white p-2 rounded">{j.deliverable.text}</pre>}
                 {j.deliverable?.url && <a className="text-sm underline break-all" href={j.deliverable.url} target="_blank" rel="noopener noreferrer nofollow">{j.deliverable.url}</a>}
+                {j.escrow_mode === 'smart_contract' && (
+                  <label className="block text-sm">
+                    Finalized transaction signature from the escrow admin tool
+                    <Input value={signatures[j.id] ?? ''} onChange={e => setSignatures({ ...signatures, [j.id]: e.target.value.trim() })} />
+                  </label>
+                )}
                 <div className="flex gap-2">
-                  <Button size="sm" disabled={busy} onClick={() => act((t) => adminResolveDispute(t, j.id, 'pay_worker', ''), 'Worker paid')}>Pay {j.provider_name}</Button>
-                  <Button size="sm" variant="outline" disabled={busy} onClick={() => act((t) => adminResolveDispute(t, j.id, 'refund_poster', ''), 'Poster refunded')}>Refund poster</Button>
+                  <Button size="sm" disabled={busy || (j.escrow_mode === 'smart_contract' && !signatures[j.id])}
+                    onClick={() => act((t) => adminResolveDispute(t, j.id, 'pay_worker', '', signatures[j.id]), 'Worker payment recorded')}>
+                    {j.escrow_mode === 'smart_contract' ? 'Verify payment' : `Pay ${j.provider_name}`}
+                  </Button>
+                  <Button size="sm" variant="outline" disabled={busy || (j.escrow_mode === 'smart_contract' && !signatures[j.id])}
+                    onClick={() => act((t) => adminResolveDispute(t, j.id, 'refund_poster', '', signatures[j.id]), 'Poster refund recorded')}>
+                    {j.escrow_mode === 'smart_contract' ? 'Verify refund' : 'Refund poster'}
+                  </Button>
                 </div>
               </div>
             ))}
