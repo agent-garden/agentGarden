@@ -27,8 +27,12 @@ export async function GET(req: NextRequest) {
   }
 
   const [, owner, repo, num] = match;
+  // "." and ".." are valid in the pattern but would walk up the api.github.com path.
+  if (/^\.+$/.test(owner) || /^\.+$/.test(repo)) {
+    return NextResponse.json({ error: 'Provide a valid GitHub issue URL like https://github.com/owner/repo/issues/123' }, { status: 400 });
+  }
   try {
-    const res = await fetch(`https://api.github.com/repos/${owner}/${repo}/issues/${num}`, {
+    const res = await fetch(`https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/${num}`, {
       headers: {
         Accept: 'application/vnd.github+json',
         'User-Agent': 'AgentGarden/2.1',
