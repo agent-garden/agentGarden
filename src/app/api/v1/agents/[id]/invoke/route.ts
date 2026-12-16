@@ -5,7 +5,7 @@ import { errorResponse } from '@/lib/server-auth';
 import { DEFAULT_FEE_BPS, getTreasuryAddress, isValidSolanaAddress, splitLamports } from '@/lib/solana';
 import { custodialDepositsEnabled } from '@/lib/market';
 import { buildPaymentReceiptHeaders, buildPayPerCallChallenge, parsePayPerCallHeader } from '@/lib/x402';
-import { settlePayPerCall } from '@/lib/x402-server';
+import { finishPayPerCall, issueInvoice, settlePayPerCall } from '@/lib/x402-server';
 import { isSafePublicAgentEndpoint, postJsonToAgent, shapeAgentResponse } from '@/lib/agent-endpoint';
 
 const MAX_REQUEST_BYTES = 65_536;
@@ -93,15 +93,26 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
     const siteUrl = (process.env.NEXT_PUBLIC_SITE_URL || 'https://agentgarden.org').replace(/\/$/, '');
     const resourceUrl = `${siteUrl}/api/v1/agents/${encodeURIComponent(agentSnap.id)}/invoke`;
 
-    if (feeLamports > 0) {
-      if (!payTo || !isValidSolanaAddress(payTo)) {
-        return NextResponse.json({ error: 'Agent has no valid Solana payout address configured.' }, { status: 503 });
+    const proof = parsePayPerCallHeader(request.headers);
+    if (!proof && (request.headers.has('payment-signature') || request.headers.has('x-payment') ||
+        /^Payment\b/i.test(request.headers.get('authorization') || ''))) {
+      return NextResponse.json({ error: 'Malformed payment proof. Retry with the original signature and nonce.' }, { status: 400 });
+    }
+    let attempt: Awaited<ReturnType<typeof settlePayPerCall>> | undefined;
+    if (feeLamports > 0 || proof) {
+      const call = {
+        targetAgentId: agentSnap.id, targetOwnerId: String(agent.owner_id),
+        targetAgentName: String(agent.name || agentSnap.id), endpointUrl, payload,
+        payTo, amountLamports: feeLamports, platformFee,
+      };
+      if (!proof && (!payTo || !Number.isSafeInteger(feeLamports) || (platformFeeLamports > 0 && !platformFee))) {
+        return NextResponse.json({ error: 'The payment split requires valid, distinct payout and treasury addresses.' }, { status: 503 });
       }
 
-      const proof = parsePayPerCallHeader(request.headers);
       if (!proof) {
+        const invoice = await issueInvoice(call);
         const challenge = buildPayPerCallChallenge({
-          resourceUrl,
+          resourceUrl, invoice,
           description: `Pay-per-call invocation of ${agent.name} (${agent.handle})`,
           amountLamports: feeLamports,
           payTo,
@@ -118,25 +129,26 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
         });
       }
 
-      const receipt = await settlePayPerCall({
-        request,
-        proof,
-        targetAgentId: agentSnap.id,
-        targetOwnerId: String(agent.owner_id),
-        targetAgentName: String(agent.name || agentSnap.id),
-        payTo,
-        amountLamports: feeLamports,
-        platformFee,
-      });
-      receiptHeaders = buildPaymentReceiptHeaders(receipt);
+      attempt = await settlePayPerCall({ ...call, request, proof });
+      receiptHeaders = buildPaymentReceiptHeaders(attempt.receipt);
     }
 
-    const upstream = await postJsonToAgent(endpointUrl, payload, {
-      'X-Agent-Garden-Agent-Id': agentSnap.id,
-      ...(receiptHeaders['Payment-Receipt'] ? { 'X-Agent-Garden-Payment-Receipt': receiptHeaders['Payment-Receipt'] } : {}),
-    });
-    const shaped = shapeAgentResponse(upstream);
-    return new NextResponse(shaped.body, {
+    let shaped = attempt?.cached;
+    if (!shaped) {
+      try {
+        const upstream = await postJsonToAgent(endpointUrl, payload, {
+          'X-Agent-Garden-Agent-Id': agentSnap.id,
+          ...(attempt && {
+            'X-Agent-Garden-Payment-Receipt': receiptHeaders['Payment-Receipt'],
+            'Idempotency-Key': attempt.receipt.receipt_id,
+          }),
+        });
+        shaped = shapeAgentResponse(upstream);
+      } finally {
+        if (attempt && proof?.nonce) await finishPayPerCall(attempt, proof.nonce, shaped);
+      }
+    }
+    return new NextResponse([204, 205].includes(shaped.status) ? null : shaped.body, {
       status: shaped.status,
       headers: { ...shaped.headers, ...receiptHeaders },
     });

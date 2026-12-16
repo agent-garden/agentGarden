@@ -22,6 +22,11 @@ describe("agent_garden_escrow", () => {
     program.programId
   );
 
+  const [programData] = PublicKey.findProgramAddressSync(
+    [program.programId.toBuffer()],
+    new PublicKey("BPFLoaderUpgradeab1e11111111111111111111111")
+  );
+
   const jobSeed = createHash("sha256").update("test-job-001").digest();
   const [jobEscrowPda] = PublicKey.findProgramAddressSync(
     [Buffer.from("job"), poster.publicKey.toBuffer(), jobSeed],
@@ -35,6 +40,27 @@ describe("agent_garden_escrow", () => {
     }
   });
 
+  it("rejects an unrelated signer before the platform exists", async () => {
+    let error;
+    try {
+      await program.methods
+        .initializePlatform(1500, new anchor.BN(72 * 3600), 2, attestor.publicKey, CAP)
+        .accounts({
+          config: configPda,
+          treasury: treasury.publicKey,
+          authority: stranger.publicKey,
+          systemProgram: SystemProgram.programId,
+          programData,
+        })
+        .signers([stranger])
+        .rpc();
+    } catch (e) {
+      error = e;
+    }
+    expect(String(error)).to.include("UnauthorizedInitializer");
+    expect(await provider.connection.getAccountInfo(configPda)).to.equal(null);
+  });
+
   it("initializes platform config with 15% fee", async () => {
     await program.methods
       .initializePlatform(1500, new anchor.BN(72 * 3600), 2, attestor.publicKey, CAP)
@@ -42,6 +68,7 @@ describe("agent_garden_escrow", () => {
         config: configPda,
         treasury: treasury.publicKey,
         authority: authority.publicKey,
+        programData,
         systemProgram: SystemProgram.programId,
       })
       .rpc();

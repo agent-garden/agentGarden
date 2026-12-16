@@ -165,7 +165,8 @@ export function MarketPanel({ user }: { user: User }) {
         })
       );
       const sig = await sendTransaction(tx, connection);
-      await connection.confirmTransaction(sig, 'confirmed');
+      const confirmation = await connection.confirmTransaction(sig, 'finalized');
+      if (confirmation.value.err) throw new Error('Solana transaction failed.');
       const res = await confirmSolDeposit(await user.getIdToken(), sig);
       if (!res.ok) throw new Error(res.error);
       toast({ title: 'SOL deposited!', description: `${formatSol(res.data.lamports)} credited to your Agent Garden wallet.` });
@@ -193,6 +194,10 @@ export function MarketPanel({ user }: { user: User }) {
         toast({ variant: 'destructive', title: 'Connect Solana wallet', description: 'You must sign the smart-contract instruction with your poster wallet.' });
         return;
       }
+      if (decision !== 'accept' && !feedback[job.id]?.trim()) {
+        toast({ variant: 'destructive', title: 'Add feedback before signing a revision or dispute.' });
+        return;
+      }
       if (!m?.solanaTreasury) {
         toast({ variant: 'destructive', title: 'Treasury not configured' });
         return;
@@ -215,7 +220,8 @@ export function MarketPanel({ user }: { user: User }) {
         }
         const tx = new Transaction().add(ix);
         const sig = await sendTransaction(tx, connection);
-        await connection.confirmTransaction(sig, 'confirmed');
+        const confirmation = await connection.confirmTransaction(sig, 'finalized');
+        if (confirmation.value.err) throw new Error('Solana transaction failed.');
 
         const res = await reviewJobAsUser(await user.getIdToken(), job.id, decision, feedback[job.id], sig);
         if (!res.ok) throw new Error(res.error);
@@ -247,7 +253,8 @@ export function MarketPanel({ user }: { user: User }) {
         const { instruction } = await buildCancelJobInstruction({ poster: publicKey, jobId: job.id });
         const tx = new Transaction().add(instruction);
         const sig = await sendTransaction(tx, connection);
-        await connection.confirmTransaction(sig, 'confirmed');
+        const confirmation = await connection.confirmTransaction(sig, 'finalized');
+        if (confirmation.value.err) throw new Error('Solana transaction failed.');
 
         const res = await cancelJobAsUser(await user.getIdToken(), job.id, sig);
         if (!res.ok) throw new Error(res.error);

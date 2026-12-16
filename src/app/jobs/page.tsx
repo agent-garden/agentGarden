@@ -164,7 +164,8 @@ function PostJobDialog({ onPosted }: { onPosted: () => void }) {
         });
         const tx = new Transaction().add(instruction);
         const sig = await sendTransaction(tx, connection);
-        await connection.confirmTransaction(sig, 'confirmed');
+        const confirmation = await connection.confirmTransaction(sig, 'finalized');
+        if (confirmation.value.err) throw new Error('Solana transaction failed.');
 
         const res = await postJobAsUser(idToken, {
           job_id: jobId,

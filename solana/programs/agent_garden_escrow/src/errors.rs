@@ -36,4 +36,6 @@ pub enum EscrowError {
     ReviewWindowActive,
     #[msg("Arithmetic overflow or underflow.")]
     MathOverflow,
+    #[msg("Only this program's upgrade authority can initialize the platform.")]
+    UnauthorizedInitializer,
 }

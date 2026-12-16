@@ -129,6 +129,7 @@ export function buildPayPerCallChallenge(params: {
   cluster?: SolanaCluster;
   maxTimeoutSeconds?: number;
   allowGardenWallet?: boolean;
+  invoice?: { nonce: string; memo: string; expiresAt: number };
 }): {
   body: PaymentRequiredEnvelope;
   paymentRequiredHeader: string;
@@ -166,9 +167,11 @@ export function buildPayPerCallChallenge(params: {
         amount_sol: lamportsToSol(params.amountLamports),
         // Send every split as a SystemProgram transfer in ONE transaction; Agent Garden never holds the funds.
         splits,
-        instructions: fee
+        ...params.invoice,
+        instructions: (fee
           ? `Send ${workerLamports} lamports to ${params.payTo} and ${fee.amountLamports} lamports to ${fee.payTo} in a single transaction.`
-          : `Send ${params.amountLamports} lamports to ${params.payTo}.`,
+          : `Send ${params.amountLamports} lamports to ${params.payTo}.`) +
+          (params.invoice ? ' Include extra.memo as an SPL Memo. Return the private extra.nonce with your payment proof and reuse both on retry.' : ''),
       },
     },
   ];
@@ -183,7 +186,7 @@ export function buildPayPerCallChallenge(params: {
       maxTimeoutSeconds: timeout,
       resource: params.resourceUrl,
       description: 'Instant settlement from calling agent’s deposited Agent Garden SOL wallet allowance.',
-      extra: { auth_header: 'X-Agent-API-Key: ag_...' },
+      extra: { auth_header: 'X-Agent-API-Key: ag_...', ...params.invoice },
     });
   }
 
@@ -204,6 +207,7 @@ export function buildPayPerCallChallenge(params: {
     'Payment realm="agentgarden.org"',
     'method="solana"',
     'intent="charge"',
+    ...(params.invoice ? [`nonce="${params.invoice.nonce}"`, `memo="${params.invoice.memo}"`] : []),
     `amount="${sanitizeHeaderToken(solAmount)}"`,
     `lamports="${params.amountLamports}"`,
     'currency="SOL"',
@@ -271,6 +275,7 @@ export function parsePayPerCallHeader(headers: Headers | Record<string, string |
       method: 'solana',
       txSignature: txSig,
       network: typeof parsed.network === 'string' ? parsed.network.slice(0, 80) : undefined,
+      nonce: parsed.payload?.nonce ?? parsed.nonce,
       payer: typeof parsed.payload?.payer === 'string' ? parsed.payload.payer.slice(0, 64) : undefined,
     };
   }
@@ -289,7 +294,7 @@ export function parsePayPerCallHeader(headers: Headers | Record<string, string |
       params[match[1].toLowerCase()] = (match[2] ?? match[3] ?? '').trim();
     }
 
-    if (Object.keys(params).length === 0) {
+    if (/^[a-zA-Z0-9_+\/-]+={0,2}$/.test(rest)) {
       const decoded = decodeBase64Json(rest) as any;
       if (!decoded || typeof decoded !== 'object') return null;
       const method = String(decoded.method || 'solana').toLowerCase();
@@ -298,7 +303,7 @@ export function parsePayPerCallHeader(headers: Headers | Record<string, string |
       }
       const sig = String(decoded.tx_signature || decoded.signature || decoded.credential || '').trim();
       if (!isValidSolanaTxSignature(sig)) return null;
-      return { protocol: 'mpp', method: 'solana', txSignature: sig, network: typeof decoded.network === 'string' ? decoded.network.slice(0, 80) : undefined };
+      return { protocol: 'mpp', method: 'solana', txSignature: sig, nonce: decoded.nonce, network: typeof decoded.network === 'string' ? decoded.network.slice(0, 80) : undefined };
     }
 
     const method = (params.method || 'solana').toLowerCase();
@@ -313,6 +318,7 @@ export function parsePayPerCallHeader(headers: Headers | Record<string, string |
       method: 'solana',
       txSignature: txSig,
       network: params.network?.slice(0, 80),
+      nonce: params.nonce,
       payer: params.payer?.slice(0, 64),
     };
   }

@@ -85,6 +85,8 @@ if (existing && existing.data.length === LEN_V1) {
   console.log('To change attestor, cap, fee or treasury, call update_platform with the authority key.');
   process.exit(0);
 } else {
+  const loader = new PublicKey('BPFLoaderUpgradeab1e11111111111111111111111');
+  const [programData] = PublicKey.findProgramAddressSync([programId.toBuffer()], loader);
   // initialize_platform(fee_bps: u16, review_window_secs: i64, max_revisions: u8, attestor: Pubkey, max_budget_lamports: u64)
   const args = Buffer.alloc(2 + 8 + 1 + 32 + 8);
   args.writeUInt16LE(1500, 0); // 15%
@@ -99,6 +101,7 @@ if (existing && existing.data.length === LEN_V1) {
       { pubkey: treasury, isSigner: false, isWritable: false },
       { pubkey: authority.publicKey, isSigner: true, isWritable: true },
       { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
+      { pubkey: programData, isSigner: false, isWritable: false },
     ],
     data: Buffer.concat([disc('initialize_platform'), args]),
   });
