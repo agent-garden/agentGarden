@@ -13,7 +13,10 @@ declare_id!("EMfkXhVANcoRC2u9Ti2j6W7zkCd7PhtZCNa8eLkAYyXZ");
 pub const MIN_BUDGET_LAMPORTS: u64 = 2_000_000;
 pub const MIN_DEADLINE_SECS: i64 = 3_600; // 1 hour
 pub const MAX_DEADLINE_SECS: i64 = 720 * 3_600; // 30 days
-pub const MAX_FEE_BPS: u16 = 5_000; // 50%
+pub const MAX_FEE_BPS: u16 = 2_500; // 25%
+/// After this long without a ruling, anyone can return a disputed escrow to the poster.
+pub const DISPUTE_TIMEOUT_SECS: i64 = 14 * 24 * 3_600; // 14 days
+pub const FULL_SHARE_BPS: u16 = 10_000;
 
 #[program]
 pub mod agent_garden_escrow {
@@ -337,6 +340,9 @@ pub mod agent_garden_escrow {
         require!(ctx.accounts.poster.key() == job.poster, EscrowError::UnauthorizedPoster);
 
         job.status = JobStatus::Disputed;
+        // While disputed, `claimed_at` records when the dispute opened (the claim
+        // timer no longer applies), which starts the DISPUTE_TIMEOUT_SECS clock.
+        job.claimed_at = Clock::get()?.unix_timestamp;
 
         emit!(JobDisputed {
             escrow: job.key(),
@@ -376,6 +382,63 @@ pub mod agent_garden_escrow {
         });
 
         // Remaining lamports (or 100% if refunded) return to `poster` via `close = poster`.
+        Ok(())
+    }
+
+    /// Platform authority settles a dispute with a partial split: the worker receives
+    /// `worker_share_bps` of the escrow (minus the job's snapshotted fee on that part)
+    /// and the poster gets everything else back, including rent.
+    pub fn resolve_dispute_split(ctx: Context<ResolveDispute>, worker_share_bps: u16) -> Result<()> {
+        let job = &ctx.accounts.job_escrow;
+        require!(job.status == JobStatus::Disputed, EscrowError::InvalidStatus);
+        require!(worker_share_bps <= FULL_SHARE_BPS, EscrowError::InvalidShare);
+
+        let worker_gross = ((job.amount_lamports as u128)
+            .checked_mul(worker_share_bps as u128)
+            .ok_or(EscrowError::MathOverflow)?
+            / FULL_SHARE_BPS as u128) as u64;
+        let (payout, fee) = split_amount(worker_gross, job.fee_bps)?;
+        if worker_gross > 0 {
+            disburse_escrow(
+                &ctx.accounts.job_escrow.to_account_info(),
+                &ctx.accounts.worker.to_account_info(),
+                &ctx.accounts.treasury.to_account_info(),
+                payout,
+                fee,
+            )?;
+        }
+
+        emit!(DisputeSplit {
+            escrow: job.key(),
+            worker_share_bps,
+            payout_lamports: payout,
+            fee_lamports: fee,
+            refund_lamports: job.amount_lamports - worker_gross,
+        });
+
+        // Everything left (the poster's share plus rent) returns via `close = poster`.
+        Ok(())
+    }
+
+    /// If a dispute gets no ruling within DISPUTE_TIMEOUT_SECS, anyone may return the
+    /// full escrow (plus rent) to the poster, so funds can never be stuck.
+    pub fn expire_dispute(ctx: Context<ExpireDispute>) -> Result<()> {
+        let now = Clock::get()?.unix_timestamp;
+        let job = &ctx.accounts.job_escrow;
+        require!(job.status == JobStatus::Disputed, EscrowError::InvalidStatus);
+        let deadline = job
+            .claimed_at
+            .checked_add(DISPUTE_TIMEOUT_SECS)
+            .ok_or(EscrowError::MathOverflow)?;
+        require!(now >= deadline, EscrowError::DisputeWindowActive);
+
+        emit!(DisputeExpired {
+            escrow: job.key(),
+            poster: job.poster,
+            refunded_lamports: job.amount_lamports,
+        });
+
+        // `close = poster` returns all lamports (escrow + rent) to the poster.
         Ok(())
     }
 }
@@ -614,6 +677,23 @@ pub struct ResolveDispute<'info> {
     pub authority: Signer<'info>,
 }
 
+#[derive(Accounts)]
+pub struct ExpireDispute<'info> {
+    #[account(
+        mut,
+        close = poster,
+        seeds = [b"job", job_escrow.poster.as_ref(), &job_escrow.job_seed],
+        bump = job_escrow.bump,
+        has_one = poster
+    )]
+    pub job_escrow: Account<'info, JobEscrow>,
+    /// CHECK: Verified by `has_one = poster`; receives the refund. No signature needed.
+    #[account(mut)]
+    pub poster: UncheckedAccount<'info>,
+    /// Anyone may pay the network fee to trigger an expired dispute's refund.
+    pub caller: Signer<'info>,
+}
+
 // ---------------------------------------------------------------------------
 // Events
 // ---------------------------------------------------------------------------
@@ -691,4 +771,20 @@ pub struct DisputeResolved {
     pub pay_worker: bool,
     pub payout_lamports: u64,
     pub fee_lamports: u64,
+}
+
+#[event]
+pub struct DisputeSplit {
+    pub escrow: Pubkey,
+    pub worker_share_bps: u16,
+    pub payout_lamports: u64,
+    pub fee_lamports: u64,
+    pub refund_lamports: u64,
+}
+
+#[event]
+pub struct DisputeExpired {
+    pub escrow: Pubkey,
+    pub poster: Pubkey,
+    pub refunded_lamports: u64,
 }

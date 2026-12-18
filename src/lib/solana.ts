@@ -432,6 +432,33 @@ export async function buildDisputeJobInstruction(opts: {
   return { instruction, jobEscrow };
 }
 
+/** After 14 days without a ruling, anyone may return a disputed escrow to the poster. */
+export const DISPUTE_TIMEOUT_SECS = 14 * 24 * 3600;
+
+export async function buildExpireDisputeInstruction(opts: {
+  poster: PublicKey;
+  caller: PublicKey;
+  jobId: string;
+  programId?: PublicKey;
+}) {
+  const programId = opts.programId || getEscrowProgramId();
+  const jobSeed = await jobIdToSeed(opts.jobId);
+  const [jobEscrow] = deriveJobEscrowPda(opts.poster, jobSeed, programId);
+  const disc = await anchorDiscriminator('expire_dispute');
+
+  const instruction = new TransactionInstruction({
+    programId,
+    keys: [
+      { pubkey: jobEscrow, isSigner: false, isWritable: true },
+      { pubkey: opts.poster, isSigner: false, isWritable: true },
+      { pubkey: opts.caller, isSigner: true, isWritable: false },
+    ],
+    data: disc as unknown as Buffer,
+  });
+
+  return { instruction, jobEscrow };
+}
+
 // ---------------------------------------------------------------------------
 // On-Chain Account State Decoder (matches Anchor JobEscrow struct)
 // ---------------------------------------------------------------------------

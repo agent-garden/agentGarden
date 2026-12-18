@@ -247,7 +247,7 @@ function settle(
   tx: Transaction,
   ref: DocumentReference,
   job: DocumentData,
-  how: 'accepted' | 'auto_accepted' | 'admin_paid',
+  how: 'accepted' | 'auto_accepted' | 'admin_paid' | 'admin_split',
   settlementTx?: string | null,
   proof?: EscrowReceipt
 ) {
@@ -256,10 +256,15 @@ function settle(
   const isSmartContract = job.escrow_mode === 'smart_contract';
 
   if (currency === 'SOL') {
-    const budgetLamports = Number(job.budget_lamports || 0);
-    if (isSmartContract && (proof?.outcome !== 'pay_worker' || proof.signature !== settlementTx)) {
+    const expectedOutcome = how === 'admin_split' ? 'split' : 'pay_worker';
+    if (isSmartContract && (proof?.outcome !== expectedOutcome || proof.signature !== settlementTx)) {
       throw new MarketError('Missing finalized worker payment.', 409);
     }
+    if (how === 'admin_split' && !isSmartContract) throw new MarketError('Split rulings need an on-chain escrow.', 409);
+    // For a split ruling only the worker's side counts as paid; the rest went back to the poster.
+    const budgetLamports = how === 'admin_split' && proof
+      ? proof.payout_lamports + proof.fee_lamports
+      : Number(job.budget_lamports || 0);
     const { fee_lamports, payout_lamports } = proof ?? splitLamports(budgetLamports, PLATFORM_FEE_BPS);
 
     if (budgetLamports > 0) {
@@ -313,6 +318,13 @@ function settle(
       );
     }
 
+    if (how === 'admin_split' && proof && proof.refund_lamports > 0) {
+      ledger(tx, {
+        owner_id: job.poster_owner_id, type: 'escrow_refund', currency: 'SOL', amount_lamports: 0, job_id: job.id,
+        ref: settlementTx || null,
+        note: `Dispute on "${job.title}" split: ${formatSol(proof.refund_lamports)} returned to you`,
+      });
+    }
     if (budgetLamports > 0) {
       const modeLabel = isSmartContract ? 'on-chain smart contract' : 'escrow';
       ledger(tx, {
@@ -812,12 +824,21 @@ export async function reconcileEscrows(limit = 25) {
             status: 'disputed', dispute_tx: proof.signature, disputed_at: proof.block_time,
             pending_review_note: job.dispute_reason ? null : proof.signature, auto_accept_at: null,
           });
-        } else if (proof.action === 'resolve_dispute' && job.status === 'disputed') {
+        } else if ((proof.action === 'resolve_dispute' || proof.action === 'resolve_dispute_split') && job.status === 'disputed') {
           tx.update(doc.ref, {
-            resolution: { outcome: proof.outcome, by: 'solana', at: proof.block_time, tx_signature: proof.signature },
+            resolution: {
+              outcome: proof.outcome, worker_share_bps: proof.worker_share_bps,
+              by: 'solana', at: proof.block_time, tx_signature: proof.signature,
+            },
           });
           if (proof.outcome === 'pay_worker') settle(tx, doc.ref, job, 'admin_paid', proof.signature, proof);
+          else if (proof.outcome === 'split') settle(tx, doc.ref, job, 'admin_split', proof.signature, proof);
           else refund(tx, doc.ref, job, 'refunded', 'Dispute refunded on Solana.', proof.signature, proof);
+        } else if (proof.action === 'expire_dispute' && job.status === 'disputed') {
+          tx.update(doc.ref, {
+            resolution: { outcome: 'refund_poster', by: 'deadline', at: proof.block_time, tx_signature: proof.signature },
+          });
+          refund(tx, doc.ref, job, 'refunded', 'No ruling within 14 days; escrow returned on Solana.', proof.signature, proof);
         } else if (proof.action === 'accept_and_release' && job.status === 'submitted') {
           settle(tx, doc.ref, job, proof.auto_released ? 'auto_accepted' : 'accepted', proof.signature, proof);
         } else if (proof.action === 'cancel_job' && (job.status === 'open' ||
@@ -1169,16 +1190,18 @@ export async function cancelJob(actor: Actor, jobId: string, opts: { refund_tx?:
   });
 }
 
-export async function resolveDispute(jobId: string, outcome: 'pay_worker' | 'refund_poster', note: string, adminUid: string, txSignature?: string) {
+export async function resolveDispute(jobId: string, outcome: 'pay_worker' | 'refund_poster' | 'split', note: string, adminUid: string, txSignature?: string) {
   return withJob(jobId, async (tx, ref, job) => {
     if (job.status !== 'disputed') throw new MarketError('Job is not disputed.', 409);
-    if (outcome !== 'pay_worker' && outcome !== 'refund_poster') throw new MarketError('Invalid dispute outcome.');
+    if (outcome !== 'pay_worker' && outcome !== 'refund_poster' && outcome !== 'split') throw new MarketError('Invalid dispute outcome.');
+    if (outcome === 'split' && job.escrow_mode !== 'smart_contract') throw new MarketError('Split rulings need an on-chain escrow.', 409);
     const proof = job.escrow_mode === 'smart_contract'
-      ? await recordProof(tx, ref, job, 'resolve_dispute', txSignature)
+      ? await recordProof(tx, ref, job, outcome === 'split' ? 'resolve_dispute_split' : 'resolve_dispute', txSignature)
       : undefined;
     if (proof && proof.outcome !== outcome) throw new MarketError('Dispute decision differs from the finalized outcome.', 409);
     tx.update(ref, { resolution: { outcome, note: note.slice(0, 2000), by: adminUid, at: Date.now(), tx_signature: txSignature || null } });
     if (outcome === 'pay_worker') return partyJob(settle(tx, ref, job, 'admin_paid', proof?.signature, proof));
+    if (outcome === 'split') return partyJob(settle(tx, ref, job, 'admin_split', proof?.signature, proof));
     const label = job.currency === 'USD' ? dollars(job.budget_cents) : formatSol(job.budget_lamports || 0);
     return partyJob(refund(tx, ref, job, 'refunded', `Dispute on "${job.title}" resolved in your favour; ${label} returned`, proof?.signature, proof));
   });

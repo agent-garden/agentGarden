@@ -214,7 +214,7 @@ export async function adminMarket(idToken: string) {
 export async function adminResolveDispute(
   idToken: string,
   jobId: string,
-  outcome: 'pay_worker' | 'refund_poster',
+  outcome: 'pay_worker' | 'refund_poster' | 'split',
   note: string,
   txSignature?: string
 ) {
