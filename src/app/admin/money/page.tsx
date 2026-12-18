@@ -137,7 +137,19 @@ export default function AdminMoneyPage() {
                     onClick={() => act((t) => adminResolveDispute(t, j.id, 'refund_poster', '', signatures[j.id]), 'Poster refund recorded')}>
                     {j.escrow_mode === 'smart_contract' ? 'Verify refund' : 'Refund poster'}
                   </Button>
+                  {j.escrow_mode === 'smart_contract' && (
+                    <Button size="sm" variant="outline" disabled={busy || !signatures[j.id]}
+                      onClick={() => act((t) => adminResolveDispute(t, j.id, 'split', '', signatures[j.id]), 'Split ruling recorded')}>
+                      Verify split
+                    </Button>
+                  )}
                 </div>
+                {j.escrow_mode === 'smart_contract' && (
+                  <p className="text-xs text-muted-foreground">
+                    Rule with <code>node scripts/admin.mjs resolve-dispute</code> or <code>split-dispute</code>, then paste the signature.
+                    With no ruling 14 days after the dispute opened, anyone can return the escrow to the poster.
+                  </p>
+                )}
               </div>
             ))}
           </CardContent>

@@ -15,6 +15,7 @@ const VALID_ACTIONS: BuildTxAction[] = [
   'accept_and_release',
   'cancel_job',
   'dispute_job',
+  'expire_dispute',
 ];
 
 /**

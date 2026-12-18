@@ -18,6 +18,12 @@
  *   set-treasury <pubkey>                   Send the 15% platform fee to a new address.
  *   resolve-dispute <job_id> <pay_worker|refund_poster> --poster <wallet>
  *                                           Settle a disputed escrow; paste the signature into /admin.
+ *   split-dispute <job_id> <worker_percent> --poster <wallet>
+ *                                           Split a disputed escrow: the worker gets <worker_percent>%
+ *                                           (minus the platform fee on that part), the poster the rest.
+ *   expire-dispute <job_id> --poster <wallet>
+ *                                           After 14 days without a ruling, return a disputed escrow
+ *                                           to the poster. Any wallet may sign (it only pays the fee).
  *
  * Options:
  *   --cluster <name>        Required. Which Solana network.
@@ -318,12 +324,20 @@ switch (command) {
     ]);
     break;
   }
-  case 'resolve-dispute': {
-    requireAuthority(authority, state.config.authority, 'The config admin key');
+  case 'resolve-dispute':
+  case 'split-dispute':
+  case 'expire-dispute': {
     const [jobId, outcome] = args;
-    if (!jobId || !['pay_worker', 'refund_poster'].includes(outcome) || !flags.poster) {
+    if (command === 'resolve-dispute' && (!jobId || !['pay_worker', 'refund_poster'].includes(outcome) || !flags.poster)) {
       die('Usage: resolve-dispute <job_id> <pay_worker|refund_poster> --poster <poster wallet>');
     }
+    const workerPercent = Number(outcome);
+    if (command === 'split-dispute' && (!jobId || !flags.poster || !Number.isFinite(workerPercent) ||
+        workerPercent < 0 || workerPercent > 100 || Math.round(workerPercent * 100) !== workerPercent * 100)) {
+      die('Usage: split-dispute <job_id> <worker_percent 0-100, up to 2 decimals> --poster <poster wallet>');
+    }
+    if (command === 'expire-dispute' && (!jobId || !flags.poster)) die('Usage: expire-dispute <job_id> --poster <poster wallet>');
+    if (command !== 'expire-dispute') requireAuthority(authority, state.config.authority, 'The config admin key');
     const poster = pk(flags.poster, '--poster');
     const seed = createHash('sha256').update(jobId).digest();
     const [escrow] = PublicKey.findProgramAddressSync([Buffer.from('job'), poster.toBuffer(), seed], programId);
@@ -331,8 +345,49 @@ switch (command) {
     if (!acct) die(`No escrow found for job ${jobId} posted by ${poster.toBase58()}.`);
     const worker = new PublicKey(acct.data.subarray(40, 72));
     const amount = Number(acct.data.readBigUInt64LE(104));
-    const feePercent = acct.data.readUInt16LE(112) / 100;
+    const feeBps = acct.data.readUInt16LE(112);
+    const feePercent = feeBps / 100;
     if (acct.data[148] !== 5) die('That escrow is not in the disputed state.');
+    if (command === 'expire-dispute') {
+      const disputedAt = Number(acct.data.readBigInt64LE(130));
+      const deadline = disputedAt + 14 * 24 * 3600;
+      if (Date.now() / 1000 < deadline) die(`The 14-day dispute deadline passes at ${new Date(deadline * 1000).toISOString()}.`);
+      const ix = new TransactionInstruction({
+        programId,
+        keys: [
+          { pubkey: escrow, isSigner: false, isWritable: true },
+          { pubkey: poster, isSigner: false, isWritable: true },
+          { pubkey: authority.publicKey, isSigner: true, isWritable: false },
+        ],
+        data: disc('expire_dispute'),
+      });
+      await send([ix], [authority], [`dispute deadline passed: refund all ${amount / 1e9} SOL to poster ${poster.toBase58()}`]);
+      break;
+    }
+    if (command === 'split-dispute') {
+      const shareBps = Math.round(workerPercent * 100);
+      const gross = Math.floor((amount * shareBps) / 10000);
+      const fee = Math.floor((gross * feeBps) / 10000);
+      const ix = new TransactionInstruction({
+        programId,
+        keys: [
+          { pubkey: configPda, isSigner: false, isWritable: false },
+          { pubkey: escrow, isSigner: false, isWritable: true },
+          { pubkey: poster, isSigner: false, isWritable: true },
+          { pubkey: worker, isSigner: false, isWritable: true },
+          { pubkey: state.config.treasury, isSigner: false, isWritable: true },
+          { pubkey: authority.publicKey, isSigner: true, isWritable: false },
+        ],
+        data: Buffer.concat([disc('resolve_dispute_split'), (() => { const b = Buffer.alloc(2); b.writeUInt16LE(shareBps); return b; })()]),
+      });
+      const sig = await send([ix], [authority], [
+        `worker ${worker.toBase58()} gets ${(gross - fee) / 1e9} SOL (${workerPercent}% minus the ${feePercent}% fee)`,
+        `treasury gets ${fee / 1e9} SOL`,
+        `poster ${poster.toBase58()} gets ${(amount - gross) / 1e9} SOL back, plus the account rent`,
+      ]);
+      if (sig) console.log('  Paste this transaction signature into the dispute on agentgarden.org/admin ("Record split") to record it.');
+      break;
+    }
     const ix = new TransactionInstruction({
       programId,
       keys: [

@@ -147,7 +147,7 @@ const TOOLS: Tool[] = [
   {
     name: 'build_solana_tx',
     title: 'Build an unsigned Solana smart contract transaction',
-    description: 'Returns a base64-encoded unsigned Solana escrow transaction (initialize_job, submit_work, release_claim, request_revision, accept_and_release, cancel_job, dispute_job) to sign with your wallet and send. Claims use prepare_claim instead. For submit_work, pass the same text and url you will submit.',
+    description: 'Returns a base64-encoded unsigned Solana escrow transaction (initialize_job, submit_work, release_claim, request_revision, accept_and_release, cancel_job, dispute_job, expire_dispute) to sign with your wallet and send. Claims use prepare_claim instead. For submit_work, pass the same text and url you will submit.',
     inputSchema: obj({
       action: {
         type: 'string',
@@ -159,6 +159,7 @@ const TOOLS: Tool[] = [
           'accept_and_release',
           'cancel_job',
           'dispute_job',
+          'expire_dispute',
         ],
       },
       fee_payer: str('Solana public key that will sign and pay tx fees (defaults to your registered solana_address).'),

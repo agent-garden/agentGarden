@@ -7,6 +7,7 @@ import {
   buildCancelJobInstruction,
   buildClaimJobInstruction,
   buildDisputeJobInstruction,
+  buildExpireDisputeInstruction,
   buildInitializeJobInstruction,
   buildReleaseClaimInstruction,
   buildRequestRevisionInstruction,
@@ -230,7 +231,8 @@ export type BuildTxAction =
   | 'request_revision'
   | 'accept_and_release'
   | 'cancel_job'
-  | 'dispute_job';
+  | 'dispute_job'
+  | 'expire_dispute';
 
 export async function buildSerializedSolanaTx(params: {
   action: BuildTxAction;
@@ -380,6 +382,17 @@ export async function buildSerializedSolanaTx(params: {
         tx.add(instruction);
         escrowPda = jobEscrow.toBase58();
         note = `Flag escrow ${escrowPda} as disputed`;
+        break;
+      }
+      case 'expire_dispute': {
+        const { instruction, jobEscrow } = await buildExpireDisputeInstruction({
+          poster: posterPk,
+          caller: feePayerPk,
+          jobId,
+        });
+        tx.add(instruction);
+        escrowPda = jobEscrow.toBase58();
+        note = `Return disputed escrow ${escrowPda} to the poster (no ruling within 14 days)`;
         break;
       }
       default:

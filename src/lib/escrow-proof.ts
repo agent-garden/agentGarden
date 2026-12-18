@@ -11,6 +11,7 @@ import {
 const actions = [
   'initialize_job', 'claim_job', 'submit_work', 'release_claim', 'request_revision',
   'dispute_job', 'accept_and_release', 'resolve_dispute', 'cancel_job',
+  'resolve_dispute_split', 'expire_dispute',
 ] as const;
 type Action = typeof actions[number];
 
@@ -48,7 +49,9 @@ function decodeInstruction(payment: FinalizedPayment, job: DocumentData) {
   const receipt = {
     signature: payment.signature, genesis: payment.genesis, slot: payment.slot,
     instruction_index: ix.index, action, block_time: payment.blockTime * 1000,
-    outcome: null as 'pay_worker' | 'refund_poster' | null,
+    outcome: null as 'pay_worker' | 'refund_poster' | 'split' | null,
+    // Share of the escrow (basis points) that went to the worker side, before the fee.
+    worker_share_bps: null as number | null,
     payload_hash: null as string | null,
     auto_released: false, fee_bps: null as number | null,
     fee_lamports: 0, payout_lamports: 0, refund_lamports: 0,
@@ -93,17 +96,35 @@ function decodeInstruction(payment: FinalizedPayment, job: DocumentData) {
     case 'cancel_job':
       check([escrow, poster], [1]);
       receipt.outcome = 'refund_poster';
+      receipt.worker_share_bps = 0;
       break;
     case 'accept_and_release':
       check([config, escrow, poster, worker, treasury], []);
       receipt.auto_released = !signers[2];
       receipt.outcome = 'pay_worker';
+      receipt.worker_share_bps = 10_000;
       break;
     case 'resolve_dispute':
       // The program checks this signer against the config at execution time.
       check([config, escrow, poster, worker, treasury, accounts[5]], [5], 9);
       requireProof(data[8] === 0 || data[8] === 1, 'Invalid dispute decision.');
       receipt.outcome = data[8] === 1 ? 'pay_worker' : 'refund_poster';
+      receipt.worker_share_bps = data[8] === 1 ? 10_000 : 0;
+      break;
+    case 'resolve_dispute_split': {
+      // The program checks this signer against the config at execution time.
+      check([config, escrow, poster, worker, treasury, accounts[5]], [5], 10);
+      const share = data.readUInt16LE(8);
+      requireProof(share <= 10_000, 'Invalid dispute split.');
+      receipt.worker_share_bps = share;
+      receipt.outcome = share === 10_000 ? 'pay_worker' : share === 0 ? 'refund_poster' : 'split';
+      break;
+    }
+    case 'expire_dispute':
+      // Anyone may trigger the refund once the dispute deadline passes; the program enforces it.
+      check([escrow, poster, accounts[2]], [2]);
+      receipt.outcome = 'refund_poster';
+      receipt.worker_share_bps = 0;
       break;
   }
   return receipt;
@@ -138,17 +159,18 @@ async function verifyPayment(connection: Connection, job: DocumentData, payment:
   function credit(address: string, value: number) {
     expectedChanges.set(address, (expectedChanges.get(address) ?? 0) + value);
   }
-  if (receipt.outcome === 'pay_worker') {
-    const split = splitLamports(amount, fee);
+  const share = receipt.worker_share_bps ?? (receipt.outcome === 'pay_worker' ? 10_000 : 0);
+  // Same integer math as the program: worker side first, then the fee on that side only.
+  const workerGross = Number((BigInt(amount) * BigInt(share)) / BigInt(10_000));
+  receipt.refund_lamports = amount - workerGross;
+  if (workerGross > 0) {
+    const split = splitLamports(workerGross, fee);
     receipt.fee_lamports = split.fee_lamports;
     receipt.payout_lamports = split.payout_lamports;
     credit(job.worker_wallet, split.payout_lamports);
     credit(getTreasuryAddress(), split.fee_lamports);
-    credit(job.poster_wallet, balance.before - amount);
-  } else {
-    receipt.refund_lamports = amount;
-    credit(job.poster_wallet, balance.before);
   }
+  credit(job.poster_wallet, balance.before - workerGross);
   for (const [key, value] of expectedChanges) {
     requireProof(payment.balance(key).change === value, 'Escrow payout, fee or rent refund mismatch.');
   }
