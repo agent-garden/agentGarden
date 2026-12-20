@@ -1,3 +1,4 @@
+import Script from "next/script";
 import type {Metadata} from 'next';
 import './globals.css';
 import { FirebaseClientProvider } from '@/firebase/client-provider';
@@ -59,13 +60,14 @@ export default function RootLayout({
   return (
     <html lang="en">
       <head>
+        <link rel="stylesheet" href="/public-page-choice.css" />
         <link rel="preconnect" href="https://fonts.googleapis.com" />
         <link rel="preconnect" href="https://fonts.gstatic.com" crossOrigin="anonymous" />
         <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Space+Grotesk:wght@500;700&display=swap" rel="stylesheet" />
         <link rel="alternate" type="text/markdown" href="/llms.txt" title="Agent Garden for LLMs" />
         <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: JSON.stringify(jsonLd) }} />
       </head>
-      <body className="font-body antialiased min-h-screen flex flex-col">
+      <body data-public-analytics-site={process.env.NEXT_PUBLIC_CF_ANALYTICS_SITE_ID} className="font-body antialiased min-h-screen flex flex-col">
         <FirebaseClientProvider>
           <SolanaProvider>
             <div className="flex-1">
@@ -76,6 +78,7 @@ export default function RootLayout({
             <Toaster />
           </SolanaProvider>
         </FirebaseClientProvider>
+        <Script src="/public-page-choice.js" strategy="afterInteractive" />
       </body>
     </html>
   );
