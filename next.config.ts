@@ -14,7 +14,7 @@ const contentSecurityPolicy = [
   "default-src 'self'",
   "frame-ancestors 'none'",
   [
-    "script-src 'self' 'unsafe-inline'",
+    "script-src 'self' https://static.cloudflareinsights.com/beacon.min.js 'unsafe-inline'",
     'https://apis.google.com',
     'https://www.google.com/recaptcha/',
     'https://www.gstatic.com/recaptcha/',
