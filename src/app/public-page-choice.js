@@ -1,5 +1,9 @@
+'use client';
+
+import { useEffect } from 'react';
+
 // Only use with manual Web Analytics installation. Auto-injection bypasses this choice.
-(() => {
+function installPublicPageChoice() {
   'use strict';
   const host = 'agentgarden.org';
   const key = 'public-page-count-v1';
@@ -68,4 +72,9 @@
     document.body.append(panel);
   }
   sync();
-})();
+}
+
+export default function PublicPageChoice() {
+  useEffect(installPublicPageChoice, []);
+  return null;
+}
