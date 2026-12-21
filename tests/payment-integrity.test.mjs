@@ -141,6 +141,45 @@ test('dispute requires finalized matching instruction, outcome and balances befo
   assert.equal((await db.collection('ledger_entries').where('job_id', '==', id).get()).size, 3);
 });
 
+test('split ruling and expired dispute settle only from matching finalized proof', async () => {
+  // Split 60% to the worker side: gross 1,200,000; 10% fee 120,000; poster gets the rest plus rent.
+  const split = await disputed(true);
+  const [config] = sol.derivePlatformConfigPda();
+  const share = Buffer.alloc(2);
+  share.writeUInt16LE(6000);
+  const ix = new TransactionInstruction({
+    programId,
+    keys: [config, split.pda, poster, worker, treasury, authority].map((pubkey, i) =>
+      ({ pubkey, isSigner: i === 5, isWritable: i > 0 && i < 5 })),
+    data: Buffer.concat([Buffer.from(await sol.anchorDiscriminator('resolve_dispute_split')), share]),
+  });
+  const pay = (changes) => finalized(split.sig, authority, [ix], changes, split.pda.toBase58());
+  pay({ [split.pda]: -2_800_000, [poster]: 1_480_000, [worker]: 1_200_000, [treasury]: 120_000 });
+  await assert.rejects(market.resolveDispute(split.id, 'split', '', 'admin', split.sig), /mismatch/);
+  pay({ [split.pda]: -2_800_000, [poster]: 1_600_000, [worker]: 1_080_000, [treasury]: 120_000 });
+  await assert.rejects(market.resolveDispute(split.id, 'pay_worker', '', 'admin', split.sig), /next finalized/);
+  assert.equal((await split.ref.get()).get('status'), 'disputed');
+  await market.resolveDispute(split.id, 'split', '', 'admin', split.sig);
+  const settled = (await split.ref.get()).data();
+  assert.equal(settled.status, 'completed');
+  assert.equal(settled.completed_by, 'admin_split');
+  assert.equal(settled.payout_lamports, 1_080_000);
+  assert.equal(settled.fee_lamports, 120_000);
+  assert.equal((await db.collection('ledger_entries').where('job_id', '==', split.id).get()).size, 4);
+
+  // No ruling within 14 days: anyone's expire_dispute returns everything to the poster.
+  const stale = await disputed(false);
+  const caller = Keypair.generate().publicKey;
+  const { instruction } = await sol.buildExpireDisputeInstruction({ poster, caller, jobId: stale.id });
+  finalized(stale.sig, caller, [instruction], { [stale.pda]: -2_800_000, [poster]: 2_800_000 }, stale.pda.toBase58());
+  await market.reconcileEscrows(100);
+  await market.reconcileEscrows(100);
+  const expired = (await stale.ref.get()).data();
+  assert.equal(expired.status, 'refunded');
+  assert.equal(expired.resolution.by, 'deadline');
+  assert.equal((await db.collection('ledger_entries').where('job_id', '==', stale.id).get()).size, 1);
+});
+
 test('refund and unattended release reconcile once, with rent returned to the poster', async () => {
   const refund = await disputed(false);
   await market.resolveDispute(refund.id, 'refund_poster', 'test', 'admin', refund.sig);

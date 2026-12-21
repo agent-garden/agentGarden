@@ -205,4 +205,109 @@ describe("agent_garden_escrow", () => {
     const after = await provider.connection.getBalance(poster.publicKey);
     expect(before - after).to.be.lessThan(50000); // only tx fees lost
   });
+
+  async function disputedJob(label: string, budgetSol: number) {
+    const seed = createHash("sha256").update(label).digest();
+    const [pda] = PublicKey.findProgramAddressSync(
+      [Buffer.from("job"), poster.publicKey.toBuffer(), seed],
+      program.programId
+    );
+    await program.methods
+      .initializeJob(Array.from(seed), new anchor.BN(budgetSol * LAMPORTS_PER_SOL), new anchor.BN(24 * 3600), null)
+      .accounts({ config: configPda, jobEscrow: pda, poster: poster.publicKey, systemProgram: SystemProgram.programId })
+      .signers([poster])
+      .rpc();
+    await program.methods
+      .claimJob()
+      .accounts({ config: configPda, jobEscrow: pda, worker: worker.publicKey, attestor: attestor.publicKey })
+      .signers([worker, attestor])
+      .rpc();
+    await program.methods
+      .submitWork(Array.from(createHash("sha256").update(label + "-work").digest()))
+      .accounts({ jobEscrow: pda, worker: worker.publicKey })
+      .signers([worker])
+      .rpc();
+    await program.methods.disputeJob().accounts({ jobEscrow: pda, poster: poster.publicKey }).signers([poster]).rpc();
+    return pda;
+  }
+
+  it("splits a dispute 60/40, taking the fee only on the worker's part", async () => {
+    const pda = await disputedJob("test-job-split", 1);
+    const escrowLamports = await provider.connection.getBalance(pda);
+    const before = await Promise.all([poster, worker, treasury].map((k) => provider.connection.getBalance(k.publicKey)));
+
+    let blocked = false;
+    try {
+      await program.methods
+        .resolveDisputeSplit(6000)
+        .accounts({ config: configPda, jobEscrow: pda, poster: poster.publicKey, worker: worker.publicKey, treasury: treasury.publicKey, authority: stranger.publicKey })
+        .signers([stranger])
+        .rpc();
+    } catch (e) {
+      blocked = String(e).includes("ConstraintHasOne");
+    }
+    expect(blocked, "only the platform authority may split a dispute").to.equal(true);
+
+    let badShare = false;
+    try {
+      await program.methods
+        .resolveDisputeSplit(10001)
+        .accounts({ config: configPda, jobEscrow: pda, poster: poster.publicKey, worker: worker.publicKey, treasury: treasury.publicKey, authority: authority.publicKey })
+        .rpc();
+    } catch (e) {
+      badShare = String(e).includes("InvalidShare");
+    }
+    expect(badShare, "share above 100% must fail").to.equal(true);
+
+    await program.methods
+      .resolveDisputeSplit(6000)
+      .accounts({ config: configPda, jobEscrow: pda, poster: poster.publicKey, worker: worker.publicKey, treasury: treasury.publicKey, authority: authority.publicKey })
+      .rpc();
+
+    const after = await Promise.all([poster, worker, treasury].map((k) => provider.connection.getBalance(k.publicKey)));
+    // Worker part = 0.6 SOL; 15% fee on it = 0.09 SOL; poster gets 0.4 SOL plus rent back.
+    expect(after[1] - before[1]).to.equal(0.51 * LAMPORTS_PER_SOL);
+    expect(after[2] - before[2]).to.equal(0.09 * LAMPORTS_PER_SOL);
+    expect(after[0] - before[0]).to.equal(escrowLamports - 0.6 * LAMPORTS_PER_SOL);
+    expect(await provider.connection.getAccountInfo(pda)).to.equal(null);
+  });
+
+  it("refuses to expire a dispute before 14 days", async () => {
+    const pda = await disputedJob("test-job-expire", 0.1);
+    let early = false;
+    try {
+      await program.methods
+        .expireDispute()
+        .accounts({ jobEscrow: pda, poster: poster.publicKey, caller: stranger.publicKey })
+        .signers([stranger])
+        .rpc();
+    } catch (e) {
+      early = String(e).includes("DisputeWindowActive");
+    }
+    expect(early).to.equal(true);
+    const escrow = await program.account.jobEscrow.fetch(pda);
+    expect(escrow.status).to.have.property("disputed");
+  });
+
+  it("caps the platform fee at 25%", async () => {
+    let rejected = false;
+    try {
+      await program.methods
+        .updatePlatform(2600, null, null, null, null)
+        .accounts({ config: configPda, authority: authority.publicKey })
+        .rpc();
+    } catch (e) {
+      rejected = String(e).includes("FeeTooHigh");
+    }
+    expect(rejected).to.equal(true);
+    await program.methods
+      .updatePlatform(2500, null, null, null, null)
+      .accounts({ config: configPda, authority: authority.publicKey })
+      .rpc();
+    expect((await program.account.platformConfig.fetch(configPda)).feeBps).to.equal(2500);
+    await program.methods
+      .updatePlatform(1500, null, null, null, null)
+      .accounts({ config: configPda, authority: authority.publicKey })
+      .rpc();
+  });
 });

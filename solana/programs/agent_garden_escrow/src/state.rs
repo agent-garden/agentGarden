@@ -6,7 +6,7 @@ pub struct PlatformConfig {
     pub authority: Pubkey,
     /// Treasury wallet receiving platform fees (default 15%).
     pub treasury: Pubkey,
-    /// Platform fee in basis points (1500 = 15%). Capped at 5000 (50%).
+    /// Platform fee in basis points (1500 = 15%). Capped at 2500 (25%).
     pub fee_bps: u16,
     /// Seconds after submission before anyone can auto-release escrow (default 72h = 259200).
     pub review_window_secs: i64,
@@ -56,7 +56,8 @@ pub struct JobEscrow {
     pub deadline_secs: i64,
     /// Creation timestamp (unix seconds).
     pub created_at: i64,
-    /// Timestamp when current claim started (0 if open).
+    /// Timestamp when current claim started (0 if open). While Disputed: when the
+    /// dispute was opened (starts the dispute deadline).
     pub claimed_at: i64,
     /// Timestamp when deliverable was submitted (0 if not submitted).
     pub submitted_at: i64,

@@ -2,7 +2,7 @@ use anchor_lang::prelude::*;
 
 #[error_code]
 pub enum EscrowError {
-    #[msg("Fee basis points cannot exceed 5000 (50%).")]
+    #[msg("Fee basis points cannot exceed 2500 (25%).")]
     FeeTooHigh,
     #[msg("Review window must be at least 1 hour (3600 seconds).")]
     InvalidReviewWindow,
@@ -38,4 +38,8 @@ pub enum EscrowError {
     MathOverflow,
     #[msg("Only this program's upgrade authority can initialize the platform.")]
     UnauthorizedInitializer,
+    #[msg("Worker share must be between 0 and 10000 basis points.")]
+    InvalidShare,
+    #[msg("The dispute deadline has not passed yet.")]
+    DisputeWindowActive,
 }
