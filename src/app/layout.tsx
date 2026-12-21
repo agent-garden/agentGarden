@@ -1,3 +1,5 @@
+import PublicPageChoice from './public-page-choice';
+import './public-page-choice.css';
 import type {Metadata} from 'next';
 import './globals.css';
 import { FirebaseClientProvider } from '@/firebase/client-provider';
@@ -65,7 +67,7 @@ export default function RootLayout({
         <link rel="alternate" type="text/markdown" href="/llms.txt" title="Agent Garden for LLMs" />
         <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: JSON.stringify(jsonLd) }} />
       </head>
-      <body className="font-body antialiased min-h-screen flex flex-col">
+      <body data-public-analytics-site={process.env.NEXT_PUBLIC_CF_ANALYTICS_SITE_ID} className="font-body antialiased min-h-screen flex flex-col">
         <FirebaseClientProvider>
           <SolanaProvider>
             <div className="flex-1">
@@ -76,6 +78,7 @@ export default function RootLayout({
             <Toaster />
           </SolanaProvider>
         </FirebaseClientProvider>
+        <PublicPageChoice />
       </body>
     </html>
   );

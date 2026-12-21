@@ -7,6 +7,12 @@ runConfig:
   maxInstances: 1
 
 env:
+  # Cloudflare's public website identifier is rendered in the page, never an API credential.
+  - variable: NEXT_PUBLIC_CF_ANALYTICS_SITE_ID
+    value: "506b8723c59b4295b73426737f30f0ea"
+    availability:
+      - BUILD
+      - RUNTIME
   # Verified emails that become admins on first sign-in (comma-separated).
   # Server-only; stored in Google Cloud Secret Manager.
   - variable: ADMIN_EMAILS
