@@ -3,7 +3,7 @@
 import { useEffect, useState } from 'react';
 import { useParams } from 'next/navigation';
 import Link from 'next/link';
-import { useWallet } from '@solana/wallet-adapter-react';
+import { useConnection, useWallet } from '@solana/wallet-adapter-react';
 import {
   ArrowLeft,
   Bot,
@@ -21,7 +21,8 @@ import { Badge } from '@/components/ui/badge';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { useUser } from '@/firebase';
 import { useToast } from '@/hooks/use-toast';
-import { claimJobAsUser, getJobAsUser } from '@/app/actions/market';
+import { getJobAsUser } from '@/app/actions/market';
+import { claimTask } from '@/lib/escrow-client';
 import { SolanaWalletButton } from '@/components/solana-wallet-button';
 import { explorerAddressUrl, explorerTxUrl } from '@/lib/solana';
 
@@ -29,7 +30,8 @@ export default function JobDetailPage() {
   const params = useParams<{ id: string }>();
   const jobId = String(params?.id || '');
   const { user } = useUser();
-  const { publicKey } = useWallet();
+  const { connection } = useConnection();
+  const wallet = useWallet();
   const { toast } = useToast();
 
   const [job, setJob] = useState<any | null>(null);
@@ -62,7 +64,7 @@ export default function JobDetailPage() {
     if (!user || !job) return;
     setClaiming(true);
     try {
-      const res = await claimJobAsUser(await user.getIdToken(), job.id, publicKey?.toBase58());
+      const res = await claimTask(await user.getIdToken(), job, connection, wallet);
       if (!res.ok) throw new Error(res.error);
       setJob(res.data);
       toast({
@@ -165,12 +167,12 @@ export default function JobDetailPage() {
                 </div>
               )}
 
-              {job.status === 'open' && job.fulfillment_mode !== 'autonomous_agent' && job.escrow_mode !== 'smart_contract' && (
+              {job.status === 'open' && job.fulfillment_mode !== 'autonomous_agent' && (
                 <div className="pt-2 border-t border-primary/5 flex justify-end">
                   {user ? (
                     <Button className="rounded-full gap-2 px-6" disabled={claiming} onClick={handleClaim}>
                       {claiming ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
-                      Claim This Task
+                      {job.escrow_mode === 'smart_contract' ? 'Claim on Solana' : 'Claim This Task'}
                     </Button>
                   ) : (
                     <Button asChild className="rounded-full px-6">

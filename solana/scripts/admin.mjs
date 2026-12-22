@@ -19,17 +19,17 @@
  *   resolve-dispute <job_id> <pay_worker|refund_poster> --poster <wallet>
  *                                           Settle a disputed escrow; paste the signature into /admin.
  *   split-dispute <job_id> <worker_percent> --poster <wallet>
- *                                           Split a disputed escrow: the worker gets <worker_percent>%
- *                                           (minus the platform fee on that part), the poster the rest.
+ *                                           Give 0.01–99.99% to the worker, less the fee on that share.
+ *                                           The poster gets the rest. Use resolve-dispute for 0% or 100%.
  *   expire-dispute <job_id> --poster <wallet>
  *                                           After 14 days without a ruling, return a disputed escrow
  *                                           to the poster. Any wallet may sign (it only pays the fee).
  *
  * Options:
  *   --cluster <name>        Required. Which Solana network.
- *   --authority <signer>    Who signs as the current admin: a keypair file (default
- *                           ~/.config/solana/id.json) or usb://ledger[?key=N].
- *   --program <id>          Program id (default: solana/target/deploy/agent_garden_escrow-keypair.json).
+ *   --authority <signer>    Admin keypair file or usb://ledger[?key=N]. On mainnet the
+ *                           default is ~/.config/agent-garden/mainnet/deployer-keypair.json.
+ *   --program <id>          Program id (default: address in the compiled IDL).
  *   --rpc <url>             RPC endpoint (default: SOLANA_RPC_URL or the cluster's public RPC).
  *   --yes                   Actually send. Without it, nothing is sent: it only shows what would change.
  *
@@ -42,6 +42,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
+import { checkGenesis, checkNetwork, checkRpcUrl, defaultSigner, parseCap } from './deployment-settings.mjs';
 import {
   clusterApiUrl,
   Connection,
@@ -78,14 +79,12 @@ if (!command || command === 'help') {
 const cluster = flags.cluster;
 if (!['mainnet-beta', 'devnet', 'testnet', 'localnet'].includes(cluster)) die('Pass --cluster mainnet-beta, devnet or localnet.');
 const rpcUrl = flags.rpc || process.env.SOLANA_RPC_URL || (cluster === 'localnet' ? 'http://127.0.0.1:8899' : clusterApiUrl(cluster));
+checkRpcUrl(rpcUrl, cluster);
 const conn = new Connection(rpcUrl, 'confirmed');
+await checkGenesis(conn, cluster);
 
-const programId = new PublicKey(
-  flags.program ||
-    Keypair.fromSecretKey(
-      Uint8Array.from(JSON.parse(fs.readFileSync(path.join(HERE, '../target/deploy/agent_garden_escrow-keypair.json'), 'utf8')))
-    ).publicKey.toBase58()
-);
+const programId = new PublicKey(flags.program ||
+  JSON.parse(fs.readFileSync(path.join(HERE, '../target/idl/agent_garden_escrow.json'), 'utf8')).address);
 const [configPda] = PublicKey.findProgramAddressSync([Buffer.from('config')], programId);
 const [programDataPda] = PublicKey.findProgramAddressSync([programId.toBuffer()], LOADER);
 
@@ -130,11 +129,16 @@ async function loadSigner(spec) {
 async function readState() {
   const [pd, cfg] = await Promise.all([conn.getAccountInfo(programDataPda), conn.getAccountInfo(configPda)]);
   if (!pd) die(`Program ${programId.toBase58()} is not deployed on ${cluster}.`);
+  if (!pd.owner.equals(LOADER) || pd.data.length < 45 || pd.data.readUInt32LE(0) !== 3) die('Invalid ProgramData account.');
   // ProgramData: u32 tag (3), u64 slot, Option<Pubkey> upgrade authority.
   const upgradeAuthority = pd.data[12] === 1 ? new PublicKey(pd.data.subarray(13, 45)) : null;
   if (!cfg) die(`Config account not initialized on ${cluster}. Run scripts/init-platform.mjs first.`);
   if (cfg.data.length < 124) die('Config is still v1. Run scripts/init-platform.mjs to upgrade it first.');
   const d = cfg.data;
+  if (!cfg.owner.equals(programId) || d.length !== 124 ||
+      !d.subarray(0, 8).equals(createHash('sha256').update('account:PlatformConfig').digest().subarray(0, 8))) {
+    die('Invalid platform configuration account.');
+  }
   return {
     upgradeAuthority,
     config: {
@@ -157,7 +161,7 @@ Agent Garden escrow on ${cluster}
   program               ${programId.toBase58()}
   program upgrade key   ${s.upgradeAuthority ? s.upgradeAuthority.toBase58() : 'NONE (program is frozen forever)'}
   config admin key      ${s.config.authority.toBase58()}
-  treasury (15% fee)    ${s.config.treasury.toBase58()}
+  treasury              ${s.config.treasury.toBase58()}
   fee                   ${s.config.fee_bps / 100}%
   claim co-signing key  ${s.config.attestor.toBase58()}
   per-job cap           ${capText}
@@ -182,6 +186,8 @@ function updatePlatformIx(authority, { treasury, newAuthority, attestor, cap } =
     keys: [
       { pubkey: configPda, isSigner: false, isWritable: true },
       { pubkey: authority, isSigner: true, isWritable: false },
+      // update_platform requires proof of control even when the loader already has this signer.
+      ...(newAuthority ? [{ pubkey: newAuthority, isSigner: true, isWritable: false }] : []),
     ],
     data: Buffer.concat([disc('update_platform'), Buffer.from([0]), optPubkey(treasury), optPubkey(newAuthority), optPubkey(attestor), optU64(cap)]),
   });
@@ -238,7 +244,8 @@ const state = await readState();
 printState(state);
 if (command === 'status') process.exit(0);
 
-const authority = await loadSigner(flags.authority || path.join(os.homedir(), '.config/solana/id.json'));
+const authority = await loadSigner(flags.authority ||
+  (cluster === 'mainnet-beta' ? defaultSigner(cluster) : process.env.SOLANA_KEYPAIR || defaultSigner(cluster)));
 const pk = (s, what) => {
   try {
     return new PublicKey(s);
@@ -264,16 +271,16 @@ switch (command) {
       summary.push(`config admin key: ${state.config.authority.toBase58()} → ${next.publicKey.toBase58()}`);
     }
     if (!ixs.length) {
-      console.log(`\nNothing to do: ${next.publicKey.toBase58()} already controls both.`);
+      console.log(`\nNothing to do: ${next.publicKey.toBase58()} already holds all available authorities.`);
       break;
     }
-    summary.push('Both change in one transaction; the new key signs too, proving you hold it.');
+    summary.push('The new key must co-sign this transaction to prove you control it.');
     const sig = await send(ixs, [authority, next], summary);
     if (sig) {
       const after = await readState();
       const ok = after.config.authority.equals(next.publicKey) && (!after.upgradeAuthority || after.upgradeAuthority.equals(next.publicKey));
       if (!ok) die('Verification failed: re-run `status` and check.');
-      console.log(`✓ Verified: ${next.publicKey.toBase58()} now controls the program and the config.`);
+      console.log(`✓ Verified: ${next.publicKey.toBase58()} now controls ${after.upgradeAuthority ? 'the program and the config' : 'the config (program immutable)'}.`);
       console.log('  From now on, pass --authority with that key for every admin command.');
     }
     break;
@@ -291,6 +298,9 @@ switch (command) {
   case 'rotate-attestor': {
     requireAuthority(authority, state.config.authority, 'The config admin key');
     const next = pk(args[0], 'The new co-signing key');
+    if (!PublicKey.isOnCurve(next.toBytes()) || next.equals(PublicKey.default) ||
+        next.equals(state.config.treasury) || next.equals(state.config.authority) ||
+        next.equals(programId) || state.upgradeAuthority?.equals(next)) die('Use a dedicated claim signer.');
     await send([updatePlatformIx(authority.publicKey, { attestor: next })], [authority], [
       `claim co-signing key: ${state.config.attestor.toBase58()} → ${next.toBase58()}`,
       'Make sure the website already has the matching SOLANA_ATTESTOR_SECRET_KEY, or claims will fail.',
@@ -307,17 +317,21 @@ switch (command) {
   }
   case 'set-cap': {
     requireAuthority(authority, state.config.authority, 'The config admin key');
-    const sol = Number(args[0]);
-    if (!Number.isFinite(sol) || sol < 0) die('Usage: set-cap <sol>, e.g. set-cap 2 (0 = no cap)');
-    const lamports = Math.round(sol * 1e9);
+    let lamports;
+    try {
+      lamports = parseCap(args[0] ?? '');
+    } catch {
+      die('Usage: set-cap <sol> with up to 9 decimal places. Only 0 disables the cap.');
+    }
     await send([updatePlatformIx(authority.publicKey, { cap: lamports })], [authority], [
-      `per-job cap → ${sol === 0 ? 'no cap' : `${sol} SOL`}`,
+      `per-job cap → ${lamports === 0n ? 'no cap' : `${args[0]} SOL`}`,
     ]);
     break;
   }
   case 'set-treasury': {
     requireAuthority(authority, state.config.authority, 'The config admin key');
     const next = pk(args[0], 'The new treasury');
+    await checkNetwork(conn, { cluster, treasury: next });
     await send([updatePlatformIx(authority.publicKey, { treasury: next })], [authority], [
       `treasury: ${state.config.treasury.toBase58()} → ${next.toBase58()}`,
       'Also update NEXT_PUBLIC_SOLANA_TREASURY in apphosting.yaml so the website matches.',
@@ -331,10 +345,18 @@ switch (command) {
     if (command === 'resolve-dispute' && (!jobId || !['pay_worker', 'refund_poster'].includes(outcome) || !flags.poster)) {
       die('Usage: resolve-dispute <job_id> <pay_worker|refund_poster> --poster <poster wallet>');
     }
-    const workerPercent = Number(outcome);
-    if (command === 'split-dispute' && (!jobId || !flags.poster || !Number.isFinite(workerPercent) ||
-        workerPercent < 0 || workerPercent > 100 || Math.round(workerPercent * 100) !== workerPercent * 100)) {
-      die('Usage: split-dispute <job_id> <worker_percent 0-100, up to 2 decimals> --poster <poster wallet>');
+    let shareBps;
+    if (command === 'split-dispute') {
+      // Parse decimal digits directly. Floating-point multiplication misreads e.g. 0.29%.
+      const parts = /^(\d{1,3})(?:\.(\d{1,2}))?$/.exec(outcome);
+      if (!jobId || !flags.poster || !parts) {
+        die('Usage: split-dispute <job_id> <worker_percent 0.01-99.99> --poster <poster wallet>');
+      }
+      shareBps = Number(parts[1]) * 100 + Number((parts[2] ?? '').padEnd(2, '0'));
+      if (shareBps === 0 || shareBps === 10000) {
+        die(`For a full ruling use resolve-dispute ${jobId} ${shareBps === 0 ? 'refund_poster' : 'pay_worker'} --poster <poster wallet>.`);
+      }
+      if (shareBps > 10000) die('Worker percentage must be between 0.01 and 99.99.');
     }
     if (command === 'expire-dispute' && (!jobId || !flags.poster)) die('Usage: expire-dispute <job_id> --poster <poster wallet>');
     if (command !== 'expire-dispute') requireAuthority(authority, state.config.authority, 'The config admin key');
@@ -343,15 +365,21 @@ switch (command) {
     const [escrow] = PublicKey.findProgramAddressSync([Buffer.from('job'), poster.toBuffer(), seed], programId);
     const acct = await conn.getAccountInfo(escrow);
     if (!acct) die(`No escrow found for job ${jobId} posted by ${poster.toBase58()}.`);
+    if (!acct.owner.equals(programId) || acct.data.length !== 182 ||
+        !acct.data.subarray(0, 8).equals(createHash('sha256').update('account:JobEscrow').digest().subarray(0, 8)) ||
+        !acct.data.subarray(8, 40).equals(poster.toBuffer()) || !acct.data.subarray(72, 104).equals(seed)) {
+      die('Invalid job escrow account.');
+    }
     const worker = new PublicKey(acct.data.subarray(40, 72));
     const amount = Number(acct.data.readBigUInt64LE(104));
     const feeBps = acct.data.readUInt16LE(112);
     const feePercent = feeBps / 100;
     if (acct.data[148] !== 5) die('That escrow is not in the disputed state.');
+    const deadline = Number(acct.data.readBigInt64LE(130)) + 14 * 24 * 3600;
+    const chainTime = await conn.getBlockTime(await conn.getSlot());
+    if (chainTime === null) die('Unable to check Solana time. Retry before signing.');
     if (command === 'expire-dispute') {
-      const disputedAt = Number(acct.data.readBigInt64LE(130));
-      const deadline = disputedAt + 14 * 24 * 3600;
-      if (Date.now() / 1000 < deadline) die(`The 14-day dispute deadline passes at ${new Date(deadline * 1000).toISOString()}.`);
+      if (chainTime < deadline) die(`The 14-day dispute deadline passes at ${new Date(deadline * 1000).toISOString()}.`);
       const ix = new TransactionInstruction({
         programId,
         keys: [
@@ -364,10 +392,11 @@ switch (command) {
       await send([ix], [authority], [`dispute deadline passed: refund all ${amount / 1e9} SOL to poster ${poster.toBase58()}`]);
       break;
     }
+    if (chainTime >= deadline) die('Dispute window closed. Use expire-dispute for a full refund.');
     if (command === 'split-dispute') {
-      const shareBps = Math.round(workerPercent * 100);
-      const gross = Math.floor((amount * shareBps) / 10000);
-      const fee = Math.floor((gross * feeBps) / 10000);
+      if (!Number.isSafeInteger(amount)) die('Escrow balance exceeds the supported display range.');
+      const gross = Number(BigInt(amount) * BigInt(shareBps) / 10000n);
+      const fee = Number(BigInt(gross) * BigInt(feeBps) / 10000n);
       const ix = new TransactionInstruction({
         programId,
         keys: [
@@ -381,11 +410,11 @@ switch (command) {
         data: Buffer.concat([disc('resolve_dispute_split'), (() => { const b = Buffer.alloc(2); b.writeUInt16LE(shareBps); return b; })()]),
       });
       const sig = await send([ix], [authority], [
-        `worker ${worker.toBase58()} gets ${(gross - fee) / 1e9} SOL (${workerPercent}% minus the ${feePercent}% fee)`,
+        `worker ${worker.toBase58()} gets ${(gross - fee) / 1e9} SOL (${shareBps / 100}% minus the ${feePercent}% fee)`,
         `treasury gets ${fee / 1e9} SOL`,
         `poster ${poster.toBase58()} gets ${(amount - gross) / 1e9} SOL back, plus the account rent`,
       ]);
-      if (sig) console.log('  Paste this transaction signature into the dispute on agentgarden.org/admin ("Record split") to record it.');
+      if (sig) console.log('  Paste the signature into the dispute on agentgarden.org/admin/money and choose "Verify split".');
       break;
     }
     const ix = new TransactionInstruction({

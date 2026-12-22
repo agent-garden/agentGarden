@@ -7,61 +7,51 @@
  *   node scripts/init-platform.mjs [devnet|mainnet-beta|testnet|localnet] [treasury_pubkey] [program_id]
  *
  * ATTESTOR_PUBKEY is the public half of SOLANA_ATTESTOR_SECRET_KEY on the web server.
- * Make one with: solana-keygen new --no-bip39-passphrase -o attestor.json
+ * Mainnet reads the public attestor from the local address book and checks any override.
+ * It requires explicit cluster and treasury arguments. Build the IDL first.
  */
 import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
 import { createHash } from 'node:crypto';
 import {
-  clusterApiUrl,
   Connection,
   Keypair,
-  PublicKey,
   sendAndConfirmTransaction,
   SystemProgram,
   Transaction,
   TransactionInstruction,
 } from '@solana/web3.js';
 
-const cluster = process.argv[2] || process.env.NEXT_PUBLIC_SOLANA_CLUSTER || 'devnet';
-const rpcUrl =
-  cluster === 'localnet'
-    ? 'http://127.0.0.1:8899'
-    : process.env.NEXT_PUBLIC_SOLANA_RPC_URL || clusterApiUrl(cluster);
+import { checkNetwork, defaultSigner, deploymentSettings, verifyReleaseFiles } from './deployment-settings.mjs';
 
-const keypairPath = process.env.SOLANA_KEYPAIR || path.join(os.homedir(), '.config/solana/id.json');
+const [cluster, treasuryAddress, programAddress] = process.argv.slice(2);
+if (cluster === 'mainnet-beta') verifyReleaseFiles();
+const keypairPath = process.env.SOLANA_KEYPAIR || defaultSigner(cluster);
+if (cluster === 'mainnet-beta' && keypairPath !== defaultSigner(cluster)) {
+  throw new Error('Unexpected SOLANA_KEYPAIR override for mainnet.');
+}
 const secret = JSON.parse(fs.readFileSync(keypairPath, 'utf8'));
 const authority = Keypair.fromSecretKey(Uint8Array.from(secret));
 
-const treasuryStr =
-  process.argv[3] || process.env.NEXT_PUBLIC_SOLANA_TREASURY || authority.publicKey.toBase58();
-const treasury = new PublicKey(treasuryStr);
-
-let programIdStr = process.argv[4] || process.env.NEXT_PUBLIC_SOLANA_PROGRAM_ID;
-if (!programIdStr) {
-  const kpFile = path.resolve(
-    path.dirname(new URL(import.meta.url).pathname),
-    '../target/deploy/agent_garden_escrow-keypair.json'
-  );
-  const progSecret = JSON.parse(fs.readFileSync(kpFile, 'utf8'));
-  programIdStr = Keypair.fromSecretKey(Uint8Array.from(progSecret)).publicKey.toBase58();
-}
-const programId = new PublicKey(programIdStr);
-
-const [configPda] = PublicKey.findProgramAddressSync([Buffer.from('config')], programId);
-const connection = new Connection(rpcUrl, 'confirmed');
-
-const attestorStr = process.env.ATTESTOR_PUBKEY;
-if (!attestorStr) {
-  console.error('Set ATTESTOR_PUBKEY (the public key of the web server attestor keypair).');
-  process.exit(1);
-}
-const attestor = new PublicKey(attestorStr);
-const maxBudgetLamports = BigInt(Math.round(Number(process.env.MAX_BUDGET_SOL ?? 2) * 1e9));
+const settings = deploymentSettings({ cluster, treasuryAddress, programAddress, payer: authority.publicKey });
+const { programId, treasury, configPda, programData, attestor, maxBudgetLamports } = settings;
+const connection = new Connection(settings.rpcUrl, 'confirmed');
+await checkNetwork(connection, settings);
 
 const LEN_V1 = 84;
 const existing = await connection.getAccountInfo(configPda);
+if (existing) {
+  const discriminator = createHash('sha256').update('account:PlatformConfig').digest().subarray(0, 8);
+  const data = existing.data;
+  if (!existing.owner.equals(programId) || ![LEN_V1, 124].includes(data.length) ||
+      !data.subarray(0, 8).equals(discriminator) || !data.subarray(8, 40).equals(authority.publicKey.toBuffer()) ||
+      !data.subarray(40, 72).equals(treasury.toBuffer())) {
+    throw new Error('Existing PlatformConfig does not match the program, authority or treasury.');
+  }
+  if (data.length === 124 && (!data.subarray(84, 116).equals(attestor.toBuffer()) ||
+      data.readBigUInt64LE(116) !== maxBudgetLamports)) {
+    throw new Error('Existing attestor or budget cap differs. Review config before using update_platform.');
+  }
+}
 const disc = (name) => createHash('sha256').update(`global:${name}`).digest().subarray(0, 8);
 
 let ix;
@@ -85,8 +75,6 @@ if (existing && existing.data.length === LEN_V1) {
   console.log('To change attestor, cap, fee or treasury, call update_platform with the authority key.');
   process.exit(0);
 } else {
-  const loader = new PublicKey('BPFLoaderUpgradeab1e11111111111111111111111');
-  const [programData] = PublicKey.findProgramAddressSync([programId.toBuffer()], loader);
   // initialize_platform(fee_bps: u16, review_window_secs: i64, max_revisions: u8, attestor: Pubkey, max_budget_lamports: u64)
   const args = Buffer.alloc(2 + 8 + 1 + 32 + 8);
   args.writeUInt16LE(1500, 0); // 15%

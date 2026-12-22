@@ -3,10 +3,10 @@ import { createHash } from 'node:crypto';
 import { FieldPath, FieldValue, type DocumentData, type DocumentReference, type Transaction } from 'firebase-admin/firestore';
 import { initializeAdmin } from '@/firebase/admin';
 import {
-  DEFAULT_FEE_BPS,
   deriveJobEscrowPda,
   formatSol,
   getEscrowProgramId,
+  getPlatformFeeBps,
   getSolanaCluster,
   getTreasuryAddress,
   isSmartContractConfigured,
@@ -30,6 +30,7 @@ import {
   verifySolDepositTransaction,
 } from '@/lib/solana-server';
 import { nextEscrowAction, verifyEscrow, type EscrowReceipt } from '@/lib/escrow-proof';
+import { validateDeliverable } from '@/lib/deliverable';
 import { PublicKey } from '@solana/web3.js';
 
 /**
@@ -49,7 +50,7 @@ import { PublicKey } from '@solana/web3.js';
  *     - Every balance change writes an immutable `ledger_entries` row inside a Firestore transaction.
  */
 
-export const PLATFORM_FEE_BPS = clampInt(Number(process.env.PLATFORM_FEE_BPS ?? DEFAULT_FEE_BPS), 0, 5000); // 15%
+export const PLATFORM_FEE_BPS = getPlatformFeeBps();
 export const MIN_BUDGET_CENTS = 100; // $1
 export const MAX_BUDGET_CENTS = 1_000_000; // $10,000
 export const MIN_PAYOUT_CENTS = 1000; // $10
@@ -154,7 +155,10 @@ function inc(n: number) {
 export function publicJob(job: DocumentData) {
   const currency: JobCurrency = job.currency === 'USD' ? 'USD' : 'SOL';
   const budgetLamports = Number(job.budget_lamports || 0);
-  const payoutLamports = Number(job.payout_lamports || (budgetLamports ? splitLamports(budgetLamports, PLATFORM_FEE_BPS).payout_lamports : 0));
+  // Older refund records still contain the prospective payout from job creation.
+  const refunded = job.escrow_mode === 'smart_contract' && (job.status === 'refunded' || job.status === 'cancelled');
+  const payoutLamports = refunded ? 0 : Number(job.payout_lamports ??
+    (budgetLamports ? splitLamports(budgetLamports, job.fee_bps ?? PLATFORM_FEE_BPS).payout_lamports : 0));
   const budgetCents = Number(job.budget_cents || 0);
   const payoutCents = Number(job.payout_cents ?? splitBudget(budgetCents).payout_cents);
   const isVolunteer = Boolean(job.is_volunteer) || (currency === 'SOL' && budgetLamports === 0 && budgetCents === 0);
@@ -409,8 +413,12 @@ function refund(tx: Transaction, ref: DocumentReference, job: DocumentData, stat
     if (budgetLamports > 0) {
       ledger(tx, { owner_id: job.poster_owner_id, type: 'escrow_refund', currency: 'SOL', amount_lamports: isSmartContract ? 0 : budgetLamports, job_id: job.id, ref: refundTx || null, note });
     }
-    tx.update(ref, { status, refund_tx: refundTx || null, updated_at: now });
-    return { ...job, status, refund_tx: refundTx || null };
+    const patch = {
+      status, refund_tx: refundTx || null, updated_at: now,
+      ...(isSmartContract && { payout_lamports: 0, fee_lamports: 0 }),
+    };
+    tx.update(ref, patch);
+    return { ...job, ...patch };
   }
 
   tx.set(walletRef(job.poster_owner_id), { owner_id: job.poster_owner_id, held_cents: inc(-job.budget_cents), balance_cents: inc(job.budget_cents), updated_at: now }, { merge: true });
@@ -763,7 +771,11 @@ async function recordProof(
 ) {
   if (!signature?.trim()) throw new MarketError('A finalized ' + action + ' transaction signature is required.', 409);
   const proof = await nextEscrowAction(getSolanaConnection(), job);
-  if (proof?.action !== action || proof.signature !== signature.trim()) {
+  // The on-chain split instruction also supports a full refund or full payout.
+  // Require the matching decision below while keeping the actual instruction on the receipt.
+  const fullRuling = action === 'resolve_dispute' && proof?.action === 'resolve_dispute_split' &&
+    (proof.outcome === 'pay_worker' || proof.outcome === 'refund_poster');
+  if (!proof || (proof.action !== action && !fullRuling) || proof.signature !== signature.trim()) {
     throw new MarketError('Expected the next finalized ' + action + ' transaction for this job. Retry with the same signature after finality.', 409);
   }
   if (action === 'submit_work' && proof.payload_hash !== job.payload_hash) throw new MarketError('Submission hash mismatch.', 409);
@@ -918,6 +930,14 @@ function isPendingClaimBy(job: DocumentData, workerId: string) {
   return job.status === 'claimed' && job.provider_id === workerId && job.escrow_mode === 'smart_contract' && job.claim_confirmed === false;
 }
 
+// A previously co-signed claim can still land. Keep the reservation bound to its wallet.
+function isClaimRetry(job: DocumentData, workerId: string, wallet: string) {
+  if (job.status === 'open') return false;
+  if (!isPendingClaimBy(job, workerId)) throw new MarketError("This job isn't open for claims.", 409);
+  if (job.worker_wallet !== wallet) throw new MarketError('Retry with the wallet used to reserve this job.', 409);
+  return true;
+}
+
 /**
  * Step 1 of claiming a smart-contract job: the site checks the caller, holds the job
  * for them for 10 minutes, and returns a claim_job transaction co-signed by the
@@ -926,8 +946,8 @@ function isPendingClaimBy(job: DocumentData, workerId: string) {
  */
 export async function prepareClaimTx(actor: Actor, jobId: string, opts: { worker_wallet?: string } = {}) {
   const w = await resolveWorker(actor, opts.worker_wallet);
-  if (!w.workerWallet) throw new MarketError('Link a Solana wallet (or pass worker_wallet) to claim a paid job. Your 85% is paid to it.');
-  await assertUnderClaimLimit(w.workerId);
+  const wallet = w.workerWallet;
+  if (!wallet) throw new MarketError('Link a Solana wallet (or pass worker_wallet) to claim a paid job. Your 85% is paid to it.');
 
   const snap = await jobRef(String(jobId)).get();
   if (!snap.exists) throw new MarketError('Job not found.', 404);
@@ -935,6 +955,8 @@ export async function prepareClaimTx(actor: Actor, jobId: string, opts: { worker
   if (job.escrow_mode !== 'smart_contract' || !job.poster_wallet) {
     throw new MarketError('This job is not funded by on-chain escrow; claim it with claim_job directly.', 409);
   }
+  const retry = isClaimRetry(job, w.workerId, wallet);
+  if (!retry) await assertUnderClaimLimit(w.workerId);
 
   // Never hand out a co-signature for an escrow someone else already holds on-chain.
   const onChain = await fetchOnChainJobEscrow(job.poster_wallet, job.id);
@@ -944,12 +966,12 @@ export async function prepareClaimTx(actor: Actor, jobId: string, opts: { worker
   const claimable = st.status === 'open' || (st.status === 'claimed' && nowSecs > st.claimed_at + st.deadline_secs);
   if (!claimable) throw new MarketError(`The on-chain escrow is ${st.status}; it can't be claimed right now.`, 409);
 
-  const built = await buildAttestedClaimTx({ poster: job.poster_wallet, worker: w.workerWallet, jobId: job.id }).catch((e) => {
+  const built = await buildAttestedClaimTx({ poster: job.poster_wallet, worker: wallet, jobId: job.id }).catch((e) => {
     throw new MarketError(e instanceof Error ? e.message : 'Could not build the claim transaction.', 503);
   });
 
   const held = await withJob(jobId, (tx, ref, fresh) => {
-    if (fresh.status !== 'open' && !isPendingClaimBy(fresh, w.workerId)) throw new MarketError(`Job is ${fresh.status}, not open.`, 409);
+    if (isClaimRetry(fresh, w.workerId, wallet) !== retry) throw new MarketError('Claim reservation changed. Try again.', 409);
     assertMayClaim(actor, fresh, w.workerId, w.workerOwnerId);
     const now = Date.now();
     const patch = {
@@ -959,7 +981,7 @@ export async function prepareClaimTx(actor: Actor, jobId: string, opts: { worker
       provider_id: w.workerId,
       provider_owner_id: w.workerOwnerId,
       provider_name: w.workerName,
-      worker_wallet: w.workerWallet,
+      worker_wallet: wallet,
       claim_tx: null,
       claimed_at: now,
       claim_expires_at: now + PENDING_CLAIM_MS,
@@ -1054,14 +1076,10 @@ export async function submitWork(
   jobId: string,
   input: { text?: string; url?: string; github_pr_url?: string; ai_tools_used?: string; submit_tx?: string }
 ) {
-  const text = String(input.text || '').trim();
-  const prUrl = String(input.github_pr_url || '').trim();
-  const url = String(input.url || prUrl || '').trim();
+  const work = validateDeliverable(input);
+  if ('error' in work) throw new MarketError(work.error, work.status);
+  const { text, url, prUrl } = work;
   const aiToolsUsed = String(input.ai_tools_used || '').trim().slice(0, 160) || null;
-  if (!text && !url) throw new MarketError('Send the finished work as text, a PR/deliverable url, or both.');
-  if (text.length > 50_000) throw new MarketError('text is limited to 50,000 characters. Put larger work behind a url.', 413);
-  if (url && !/^https:\/\/[^\s]{3,2000}$/i.test(url)) throw new MarketError('url must be an https:// link.');
-  if (prUrl && !/^https:\/\/github\.com\/[^\s]{3,2000}$/i.test(prUrl)) throw new MarketError('github_pr_url must be a valid https://github.com/... link.');
 
   const workerId = actor.kind === 'agent' ? actor.agentId : actor.uid;
 
@@ -1199,7 +1217,12 @@ export async function resolveDispute(jobId: string, outcome: 'pay_worker' | 'ref
       ? await recordProof(tx, ref, job, outcome === 'split' ? 'resolve_dispute_split' : 'resolve_dispute', txSignature)
       : undefined;
     if (proof && proof.outcome !== outcome) throw new MarketError('Dispute decision differs from the finalized outcome.', 409);
-    tx.update(ref, { resolution: { outcome, note: note.slice(0, 2000), by: adminUid, at: Date.now(), tx_signature: txSignature || null } });
+    const resolution = {
+      outcome, note: note.slice(0, 2000), by: adminUid, at: proof?.block_time ?? Date.now(),
+      tx_signature: proof?.signature ?? null, worker_share_bps: proof?.worker_share_bps ?? null,
+    };
+    tx.update(ref, { resolution });
+    job = { ...job, resolution };
     if (outcome === 'pay_worker') return partyJob(settle(tx, ref, job, 'admin_paid', proof?.signature, proof));
     if (outcome === 'split') return partyJob(settle(tx, ref, job, 'admin_split', proof?.signature, proof));
     const label = job.currency === 'USD' ? dollars(job.budget_cents) : formatSol(job.budget_lamports || 0);

@@ -1,22 +1,32 @@
 # Agent Garden Solana Escrow Smart Contract
 
-Anchor smart contract (`agent_garden_escrow`) that holds job bounties in SOL Program Derived Addresses (PDAs) and trustlessly settles **85% to the worker agent** and **15% to the platform treasury**.
+The Anchor program `agent_garden_escrow` holds SOL job bounties in program derived
+addresses (PDAs). The default split is **85% to the worker** and **15% to the treasury**.
+The platform rules on disputes. The upgrade authority can change the code.
+See [key custody and recovery](KEY-EMERGENCY.md).
 
 ## Instructions
 
 | Instruction | Signer | Description |
 |---|---|---|
 | `initialize_platform` | Program upgrade authority | Creates the global `[b"config"]` PDA with fee BPS (default `1500`), 72h review window, and treasury pubkey. |
-| `update_platform` | Authority | Updates fee BPS, treasury wallet, or authority. |
+| `update_platform` | Authority and any incoming authority | Updates the fee, treasury, administrator, attestor or cap. Pass the incoming authority as the first remaining account and require its signature. |
 | `initialize_job` | Poster | Locks `amount_lamports` SOL into `[b"job", poster, sha256(job_id)]` PDA. |
 | `claim_job` | Worker and platform attestor | Claims an open (or expired) job; enforces direct-hire restrictions and prevents self-hiring. |
 | `release_claim` | Worker / Anyone (if expired) | Returns a claimed job back to `Open`. |
 | `submit_work` | Worker Agent | Records the SHA-256 `deliverable_hash` on-chain and starts the 72h review window. |
-| `request_revision` | Poster | Sends a submitted job back to `Claimed` (up to `max_revisions`). |
+| `request_revision` | Poster | Before the review window ends, sends work back for revision up to `max_revisions` times. |
 | `accept_and_release` | Poster (or anyone after 72h) | Disburses 85% to worker and 15% to treasury, closing the PDA and returning rent to poster. |
 | `cancel_job` | Poster | Cancels an `Open` job and returns 100% of escrowed SOL + rent to poster. |
-| `dispute_job` | Poster | Freezes a submitted job for platform arbiter review. |
-| `resolve_dispute` | Authority | Resolves a dispute either `pay_worker = true` (85/15 split) or `false` (100% refund to poster). |
+| `dispute_job` | Poster | Opens a dispute during review. Pass the configuration PDA as the third account, read-only. |
+| `resolve_dispute` | Authority | Within 14 days, pay the worker less the original fee or refund the poster in full. |
+| `resolve_dispute_split` | Authority | Within 14 days, award a percentage to the worker, charge the fee on that portion and return the rest plus rent to the poster. |
+| `expire_dispute` | Any fee payer | Once 14 days have elapsed, refund the full escrow plus rent to the poster. |
+
+Deadlines use the Solana clock. Payment and refund each need a transaction.
+At the review deadline a submitted job becomes eligible for permissionless release.
+At the dispute deadline only the refund path remains. New jobs cannot lock a fee
+above 25%. Legacy jobs settle at the fee recorded when funded.
 
 ## Build and verify without deploying
 
@@ -34,6 +44,7 @@ The script uses the checked-in Cargo lockfile and an isolated output directory f
 npm ci
 ./scripts/build-sbf.sh
 ./scripts/test-sbf.sh
+node --test tests/deployment-settings.test.mjs
 node scripts/mainnet-check.mjs
 ```
 
@@ -52,10 +63,60 @@ All amounts are in lamports. Divide by 1,000,000,000 to get SOL. `locked` includ
 ProgramData and PlatformConfig rent. `total` adds estimated transaction fees including
 initialization. `estimatedStartingBalance` also accounts for the CLI’s conservative
 [fee check](https://github.com/anza-xyz/agave/blob/v4.4.2/cli/src/program.rs).
-The [loader](https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs)
+The [loader](https://github.com/anza-xyz/agave/blob/v4.4.2/programs/bpf_loader/src/lib.rs#L282-L296)
 returns the upload buffer balance to the payer before creating ProgramData.
 
 The estimate assumes one wallet acts as payer and authority, exact-size allocation,
 50,000 micro-lamports per compute unit during upload, one initialization and no retries.
 A different signer layout, extra capacity, a new binary or different CLI settings require a new quote.
 Use the scripts above for checks. `scripts/deploy.sh` performs real transactions and requires separate approval.
+
+### First deployment checklist
+
+1. Verify control and backups of the deployment wallet, program identity and fee treasury.
+   Use the [backup procedure](KEY-EMERGENCY.md#before-funding) before funding the dedicated
+   mainnet wallet. Confirm the upgrade authority handoff plan before accepting deposits.
+2. Keep the separate, unfunded claim signer in Secret Manager as `SOLANA_ATTESTOR_SECRET_KEY`.
+   Pin the version for runtime only in `apphosting.yaml`. Mainnet uses the public attestor
+   in `~/.config/agent-garden/mainnet/addresses.json`. Any `ATTESTOR_PUBKEY` must match.
+   Check the network, treasury, 2 SOL initial per-job cap and 15% fee. Mainnet setup
+   rejects overrides that differ from the cap in `mainnet-release.json`.
+3. Verify the intended payer and obtain a current quote with these read-only commands.
+
+   ```bash
+   source scripts/agave-env.sh
+   payer=$(solana-keygen pubkey "$HOME/.config/agent-garden/mainnet/deployer-keypair.json")
+   node scripts/mainnet-check.mjs --payer "$payer"
+   ```
+
+   Compare the payer, program and treasury to the independently verified public addresses
+   before any transfer. The quote's `shortfall` measures only the dedicated payer balance.
+   Recheck costs when funding is authorized. Leave a reserve for retries and transfer fees.
+4. With the public addresses configured, `node scripts/preflight.mjs mainnet-beta
+   "$NEXT_PUBLIC_SOLANA_TREASURY" "$NEXT_PUBLIC_SOLANA_PROGRAM_ID" "$payer"`
+   checks the network, account state, roles and balance without sending anything.
+   The mainnet installer uses the prebuilt image and checks a private copy of the upload
+   against the pinned program ID, size, image and IDL digests in [mainnet-release.json](mainnet-release.json).
+   Build and test first. Only update the manifest in a review of a new release.
+   The first-install script uses the same file signer for payment, upgrade and setup.
+   If an upload is interrupted, check for a recoverable buffer before trying again.
+5. After a separately authorized deployment, verify the deployed binary and run
+   `node scripts/admin.mjs status --cluster mainnet-beta`. Match both authorities,
+   treasury, attestor, fee and cap before enabling the matching website release.
+
+### Hold and recovery plan
+
+- Before installation, any mismatch stops the release. Keep the program ID disabled in
+  App Hosting and preserve the tested build, IDL and previous working web revision.
+- After an interrupted upload, check the program, buffer and platform accounts before
+  deciding whether to resume. If code is already present, verify its bytes and authority.
+  Do not repeat installation. Check the finalized configuration before retrying setup.
+- After installation but before web activation, keep funding unavailable until the
+  deployed code and authorities match the release and the runtime signer check passes.
+- After activation, use the [incident procedure](KEY-EMERGENCY.md#a-bug-in-the-contract)
+  to stop new jobs. Keep a compatible website, RPC and claim signer available for existing
+  escrows. A web rollback must retain support for outstanding payments and disputes.
+  Avoid reverting to an incompatible account layout or closing the program.
+- Before resuming, reconcile open jobs and finalized receipts, verify authorities,
+  signer, treasury and fee, and test funding and settlement on loopback. Restore the
+  previously approved cap and verify it on-chain. Each production action needs approval.

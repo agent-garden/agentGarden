@@ -6,12 +6,32 @@ This is the plain-language plan for who controls the escrow contract, how to mov
 
 | Key | Where it lives | What it can do | If someone steals it |
 |---|---|---|---|
-| **Admin key** (program upgrade + config) | Starts on the laptop (`~/.config/solana/id.json`). Moves to a Ledger right after launch. | Replace the contract's code, change the fee, treasury, cap and co-signing key, and settle disputes. | **Worst case.** They could replace the contract and take every SOL held in escrow. This is why it belongs on a Ledger. |
-| **Server co-signing key** (`SOLANA_ATTESTOR_SECRET_KEY`) | Firebase App Hosting secret. | Co-sign job claims, so only workers registered on the site can claim. | They can let anyone claim open jobs. They still can't take escrowed SOL without the poster accepting the work (or the 72h auto-release after delivery). |
-| **Treasury** (`77deSo…`) | Your own wallet. | Receives the 15% fee. | They can spend the fees already collected. |
+| **Deployment wallet** (initial upgrade and admin key) | `~/.config/agent-garden/mainnet/deployer-keypair.json` | Pays installation fees. After deployment it can replace code, change settings and settle disputes until those powers are transferred. | An attacker with upgrade authority could take all escrowed SOL. |
+| **Program identity** | `~/.config/agent-garden/mainnet/program-keypair.json` | Establishes the program address at first installation. | An attacker could use the address before installation. Upgrade control is separate after installation. |
+| **Server co-signing key** (`SOLANA_ATTESTOR_SECRET_KEY`) | Google Secret Manager, bound only at server runtime. | Co-signs worker claims. Keep it unfunded. | Someone could bypass server eligibility checks. |
+| **Treasury** (`77deSo…paTNR`) | Phantom. | Receives the 15% fee. | An attacker can spend its balance. |
 | **House agent wallet** | `~/.config/agent-garden/house-agent-wallet.json` | Claims and submits the house agent's jobs; receives its 85%. | They can spend what it has earned. |
 
-## Right after launch: move control to the Ledger
+## Before funding
+
+1. Compare Phantom's full Solana receive address with the public treasury in the production
+   config and the local address book. Verify access to the account and its recovery method privately.
+2. Keep the mainnet folder private (mode 700) and each of its three files at mode 600.
+   The keypair files are readable by processes running as your Mac user. FileVault protects
+   the disk at rest. Keep the general Solana CLI wallet separate for development.
+3. From `solana/`, run `/bin/bash scripts/backup-mainnet.sh`. Enter a unique password in
+   the macOS dialog. The script creates an AES-256 encrypted disk image in your home folder,
+   reopens it read-only, compares both keys and the public `addresses.json`, then ejects it.
+   Stop if verification fails. Copy the verified image to an offline drive. Check that the
+   copy opens with the password, eject it and store the password separately.
+4. The image covers only these three files. Keep Phantom recovery separate. Never upload
+   wallet files, recovery phrases or backup passwords. For recovery, restore on a trusted Mac,
+   check owner and permissions, then use `solana-keygen pubkey` on each file to compare the
+   two public keys against independent records. Confirm the treasury and attestor separately.
+5. Before accepting customer funds, plan a tested hardware or multisignature handoff.
+   The following section covers a Ledger only. The current admin tool has no multisig workflow.
+
+## Optional Ledger handoff after deployment
 
 1. Plug in the Ledger, unlock it and open the **Solana** app. In the app's settings, turn on **Blind signing**.
 2. Check what controls the contract now:
@@ -41,16 +61,21 @@ Every command shows what it will change first. Add `--yes` to do it, and `--auth
    ```bash
    node scripts/admin.mjs freeze-claims --cluster mainnet-beta --authority usb://ledger --yes
    ```
-2. Make a new key: `solana-keygen new --no-bip39-passphrase -o ~/agent-garden-attestor-2.json`
-3. Store it as the Firebase secret `SOLANA_ATTESTOR_SECRET_KEY` and redeploy the site.
-4. Turn claims back on with the new key's address (`solana-keygen pubkey ~/agent-garden-attestor-2.json`):
+2. Generate a new dedicated signer in memory. Send the JSON keypair directly to a new version
+   of `SOLANA_ATTESTOR_SECRET_KEY` via standard input. Keep all secret material out of logs and files.
+3. Verify its public address, review access, update the secret version in `apphosting.yaml`
+   and roll out the server with the new runtime binding while claims remain frozen.
+4. Turn claims back on with the verified new public address.
    ```bash
    node scripts/admin.mjs rotate-attestor <new address> --cluster mainnet-beta --authority usb://ledger --yes
    ```
-5. Check open jobs for claims you don't recognise. Posters can ask for revisions or dispute.
+5. Check the live settings, update the local public address book and disable the compromised
+   secret version. Review open jobs for claims you don't recognise.
 
 ### The laptop admin key leaked before the handoff
-Run the handoff to the Ledger **immediately** (see above). Whoever signs first wins, so don't wait. Then run `status` to confirm the Ledger is in control.
+Before deployment, stop and replace the compromised key on a clean machine. Verify the new
+address, update the public address book and make a new encrypted backup. After deployment,
+urgently transfer both authorities to a verified clean signer and confirm with `status`.
 
 ### The Ledger is lost or broken
 Restore the 24 words onto a new Ledger. It gives the same address, so nothing on-chain needs to change.
@@ -67,18 +92,21 @@ Move whatever is left out of it with your wallet app, then point the fee at a ne
 ```bash
 node scripts/admin.mjs set-treasury <new address> --cluster mainnet-beta --authority usb://ledger --yes
 ```
-Also update `NEXT_PUBLIC_SOLANA_TREASURY` in `apphosting.yaml` so the site matches.
+Also update `NEXT_PUBLIC_SOLANA_TREASURY` in `apphosting.yaml` and the local address book.
+Verify the live site matches the on-chain settings after rollout.
 
 ### A bug in the contract
-1. Stop new jobs. Existing jobs keep working, so people can still finish, get paid or cancel:
-   ```bash
-   node scripts/admin.mjs stop-new-jobs --cluster mainnet-beta --authority usb://ledger --yes
-   ```
-2. Fix, test and upgrade the code, with the Ledger signing:
-   ```bash
-   solana program deploy target/deploy/agent_garden_escrow.so --program-id EMfkXhVANcoRC2u9Ti2j6W7zkCd7PhtZCNa8eLkAYyXZ --upgrade-authority usb://ledger --url mainnet-beta
-   ```
-3. Turn jobs back on: `node scripts/admin.mjs set-cap 2 --cluster mainnet-beta --authority usb://ledger --yes`
+1. Run `node scripts/admin.mjs status --cluster mainnet-beta` and record both authorities,
+   the active cap and fee. Use the actual config signer when previewing
+   `node scripts/admin.mjs stop-new-jobs --cluster mainnet-beta`.
+2. After an authorized pause, verify the cap is **1 lamport**. Zero would remove the
+   limit. Verify a new funded job is blocked and existing settlements still work on a
+   local replica. Monitor live escrow accounts and the corresponding application records.
+3. Keep the active program available to settle or refund outstanding jobs. Only roll back
+   the web release to a compatible revision. Program closure is permanent and can strand
+   funds. A code upgrade needs a separately reviewed artifact and the upgrade authority.
+4. Follow the [recovery checklist](README.md#hold-and-recovery-plan) before restoring
+   the previous cap. Confirm the final config and resumed operations.
 
 ## Everyday admin
 
@@ -99,4 +127,4 @@ Also update `NEXT_PUBLIC_SOLANA_TREASURY` in `apphosting.yaml` so the site match
 - set-treasury;
 - resolve-dispute paying exactly 85%/15%.
 
-The Ledger's USB connection works on this Mac. Signing with an actual Ledger hasn't been tried yet, so do the first handoff on devnet before mainnet.
+Signing with an actual Ledger remains unverified. Rehearse a handoff with separate development keys on devnet first.

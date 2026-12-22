@@ -42,4 +42,12 @@ pub enum EscrowError {
     InvalidShare,
     #[msg("The dispute deadline has not passed yet.")]
     DisputeWindowActive,
+    #[msg("The review window has closed. Release the escrow to the worker.")]
+    ReviewWindowClosed,
+    #[msg("The dispute deadline has passed. Use expire_dispute to refund the poster.")]
+    DisputeWindowClosed,
+    #[msg("The incoming platform authority must also sign the transfer.")]
+    MissingNewAuthoritySignature,
+    #[msg("Use valid platform keys and a dedicated claim attestor.")]
+    InvalidPlatformKeys,
 }

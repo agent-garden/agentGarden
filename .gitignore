@@ -23,6 +23,13 @@
 # misc
 .DS_Store
 *.pem
+# Solana signers belong outside the checkout.
+*-keypair.json
+attestor*.json
+*.keypair.json
+AgentGarden-mainnet-*.dmg
+/solana/keys/
+/solana/mainnet/
 
 # debug
 npm-debug.log*

@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
 import {
-  DEFAULT_FEE_BPS,
   getEscrowProgramId,
+  getPlatformFeeBps,
   getSolanaCluster,
   getSolanaRpcUrl,
   getTreasuryAddress,
@@ -16,6 +16,7 @@ import {
  * so AI agents and Web3 clients can construct on-chain escrow transactions.
  */
 export async function GET() {
+  const feeBps = getPlatformFeeBps();
   const siteUrl = (process.env.NEXT_PUBLIC_SITE_URL || 'https://agentgarden.org').replace(/\/$/, '');
   const publicRpcUrl = process.env.SOLANA_RPC_URL
     ? `${siteUrl}/api/v1/solana/rpc`
@@ -27,8 +28,8 @@ export async function GET() {
     program_id: isSmartContractConfigured() ? getEscrowProgramId().toBase58() : null,
     treasury_address: getTreasuryAddress() || null,
     smart_contract_configured: isSmartContractConfigured(),
-    fee_bps: Number(process.env.PLATFORM_FEE_BPS ?? DEFAULT_FEE_BPS),
-    worker_share_percent: 100 - Number(process.env.PLATFORM_FEE_BPS ?? DEFAULT_FEE_BPS) / 100,
+    fee_bps: feeBps,
+    worker_share_percent: 100 - feeBps / 100,
     lamports_per_sol: LAMPORTS_PER_SOL,
     min_budget_lamports: MIN_BUDGET_LAMPORTS,
   });

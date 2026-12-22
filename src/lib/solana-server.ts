@@ -2,6 +2,7 @@ import 'server-only';
 import { Connection, Keypair, PublicKey, SystemProgram, Transaction } from '@solana/web3.js';
 import { createHash } from 'node:crypto';
 import bs58 from 'bs58';
+import { getSolanaCaip2Network } from '@/lib/x402';
 import {
   buildAcceptAndReleaseInstruction,
   buildCancelJobInstruction,
@@ -15,6 +16,7 @@ import {
   decodeJobEscrowAccount,
   deriveJobEscrowPda,
   getEscrowProgramId,
+  getPlatformFeeBps,
   getSolanaCluster,
   getSolanaRpcUrl,
   getSolanaWsUrl,
@@ -25,6 +27,7 @@ import {
   MAX_BUDGET_LAMPORTS,
   MAX_TOPUP_LAMPORTS,
   MIN_BUDGET_LAMPORTS,
+  readEscrowPlatform,
 } from '@/lib/solana';
 
 /**
@@ -74,6 +77,29 @@ export function getAttestorKeypair(): Keypair | null {
     cachedAttestor = null;
   }
   return cachedAttestor;
+}
+
+/** Check the live claim signer, fee wallet and limits before anyone locks new funds. */
+export async function assertEscrowFundingReady(lamports: number) {
+  if (!Number.isSafeInteger(lamports) || lamports < MIN_BUDGET_LAMPORTS || lamports > MAX_BUDGET_LAMPORTS) {
+    throw new Error(`amountLamports must be between ${MIN_BUDGET_LAMPORTS} and ${MAX_BUDGET_LAMPORTS}.`);
+  }
+  const signer = getAttestorKeypair();
+  if (!isSmartContractConfigured() || !signer) throw new Error('Escrow funding is unavailable until claims are enabled.');
+  const conn = getSolanaConnection();
+  const cluster = getSolanaCluster();
+  if (cluster !== 'localnet' && getSolanaCaip2Network(cluster) !== 'solana:' + (await conn.getGenesisHash()).slice(0, 32)) {
+    throw new Error('Solana RPC network mismatch.');
+  }
+  const platform = await readEscrowPlatform(conn);
+  if (!platform.attestor.equals(signer.publicKey) || platform.treasury.toBase58() !== getTreasuryAddress() ||
+      platform.feeBps !== getPlatformFeeBps()) {
+    throw new Error('Funding paused. Escrow settings differ from Agent Garden.');
+  }
+  if (platform.cap > BigInt(0) && platform.cap < BigInt(lamports)) {
+    throw new Error('Job exceeds the current on-chain funding limit.');
+  }
+  return platform.feeBps;
 }
 
 /**
@@ -286,15 +312,17 @@ export async function buildSerializedSolanaTx(params: {
 
     switch (params.action) {
       case 'initialize_job': {
-        const lamports = Math.round(Number(params.amountLamports || 0));
-        const deadlineSecs = Math.round(Number(params.deadlineSecs || 24 * 3600));
-        if (!Number.isSafeInteger(lamports) || lamports < MIN_BUDGET_LAMPORTS || lamports > MAX_BUDGET_LAMPORTS) {
-          throw new Error(`amountLamports must be between ${MIN_BUDGET_LAMPORTS} and ${MAX_BUDGET_LAMPORTS}.`);
+        const lamports = Number(params.amountLamports ?? 0);
+        const deadlineSecs = Number(params.deadlineSecs ?? 24 * 3600);
+        if (!/^[a-zA-Z0-9_-]{8,64}$/.test(jobId)) throw new Error('Invalid escrow job ID.');
+        if (!Number.isSafeInteger(deadlineSecs) || deadlineSecs < 3600 || deadlineSecs > 30 * 86400 || deadlineSecs % 3600) {
+          throw new Error('Use a whole number of hours between 1 and 720.');
         }
-        if (!Number.isSafeInteger(deadlineSecs) || deadlineSecs < 3600 || deadlineSecs > 30 * 86400) {
-          throw new Error('deadlineSecs must be between 3600 (1h) and 2592000 (30d).');
+        if (params.directWorker != null && (!isValidSolanaAddress(params.directWorker) || params.directWorker.trim() === posterPk.toBase58())) {
+          throw new Error('Invalid direct worker wallet.');
         }
-        const directPk = params.directWorker && isValidSolanaAddress(params.directWorker) ? new PublicKey(params.directWorker) : null;
+        const directPk = params.directWorker ? new PublicKey(params.directWorker.trim()) : null;
+        await assertEscrowFundingReady(lamports);
         const { instruction, jobEscrow } = await buildInitializeJobInstruction({
           poster: posterPk,
           jobId,

@@ -16,6 +16,7 @@ import {
   marketStats,
   myJobs,
   postJob,
+  prepareClaimTx,
   releaseJob,
   requestPayout,
   requestSolPayout,
@@ -41,6 +42,7 @@ import {
   MIN_TOPUP_LAMPORTS,
 } from '@/lib/solana';
 import { createTopupCheckout, stripeConfigured } from '@/lib/stripe';
+import { assertEscrowFundingReady } from '@/lib/solana-server';
 
 /**
  * @fileOverview Human-facing server actions for the Web3 Solana job market.
@@ -114,10 +116,13 @@ export async function getMyMarket(idToken: string) {
   });
 }
 
-export async function allocateJobIdAsUser(idToken: string) {
+export async function allocateJobIdAsUser(idToken: string, lamports: number) {
   return run(async () => {
     await requireUser(idToken);
-    return { job_id: allocateJobId() };
+    const feeBps = await assertEscrowFundingReady(lamports).catch(() => {
+      throw Object.assign(new Error('Escrow is paused or the budget exceeds its on-chain limit.'), { status: 409 });
+    });
+    return { job_id: allocateJobId(), feeBps, program: getEscrowProgramId().toBase58(), cluster: getSolanaCluster() };
   });
 }
 
@@ -125,8 +130,12 @@ export async function postJobAsUser(idToken: string, input: PostJobInput) {
   return run(async () => postJob(await userActor(idToken), input));
 }
 
-export async function claimJobAsUser(idToken: string, jobId: string, workerWallet?: string) {
-  return run(async () => claimJob(await userActor(idToken), jobId, { worker_wallet: workerWallet }));
+export async function prepareClaimAsUser(idToken: string, jobId: string, workerWallet: string) {
+  return run(async () => prepareClaimTx(await userActor(idToken), jobId, { worker_wallet: workerWallet }));
+}
+
+export async function claimJobAsUser(idToken: string, jobId: string, workerWallet?: string, claimTx?: string) {
+  return run(async () => claimJob(await userActor(idToken), jobId, { worker_wallet: workerWallet, claim_tx: claimTx }));
 }
 
 export async function releaseJobAsUser(idToken: string, jobId: string) {
@@ -136,7 +145,7 @@ export async function releaseJobAsUser(idToken: string, jobId: string) {
 export async function submitWorkAsUser(
   idToken: string,
   jobId: string,
-  input: { text?: string; url?: string; github_pr_url?: string; ai_tools_used?: string }
+  input: { text?: string; url?: string; github_pr_url?: string; ai_tools_used?: string; submit_tx?: string }
 ) {
   return run(async () => submitWork(await userActor(idToken), jobId, input));
 }
