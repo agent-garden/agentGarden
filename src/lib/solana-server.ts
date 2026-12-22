@@ -3,6 +3,7 @@ import { Connection, Keypair, PublicKey, SystemProgram, Transaction } from '@sol
 import { createHash } from 'node:crypto';
 import bs58 from 'bs58';
 import { getSolanaCaip2Network } from '@/lib/x402';
+import { fetchSolanaRpc, getPublicClusterRpcUrl } from '@/lib/solana-rpc';
 import {
   buildAcceptAndReleaseInstruction,
   buildCancelJobInstruction,
@@ -18,8 +19,6 @@ import {
   getEscrowProgramId,
   getPlatformFeeBps,
   getSolanaCluster,
-  getSolanaRpcUrl,
-  getSolanaWsUrl,
   getTreasuryAddress,
   isSmartContractConfigured,
   isValidSolanaAddress,
@@ -38,16 +37,20 @@ import {
 let cachedConnection: Connection | null = null;
 
 export function getServerSolanaRpcUrl(): string {
-  return process.env.SOLANA_RPC_URL || getSolanaRpcUrl();
+  const endpoint = process.env.SOLANA_RPC_URL || getPublicClusterRpcUrl();
+  // Reject malformed endpoints before the SDK can include them in an error.
+  if (!URL.canParse(endpoint) || !/^https?:\/\//.test(endpoint)) {
+    throw new Error('Invalid server RPC configuration');
+  }
+  return endpoint;
 }
 
 export function getSolanaConnection(): Connection {
   if (!cachedConnection) {
     const siteUrl = (process.env.NEXT_PUBLIC_SITE_URL || 'https://agentgarden.org').replace(/\/$/, '');
-    const wsEndpoint = getSolanaWsUrl();
     cachedConnection = new Connection(getServerSolanaRpcUrl(), {
       commitment: 'confirmed',
-      ...(wsEndpoint ? { wsEndpoint } : {}),
+      fetch: fetchSolanaRpc,
       httpHeaders: {
         Origin: siteUrl,
         Referer: `${siteUrl}/`,
