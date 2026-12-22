@@ -42,7 +42,7 @@ jobs:
         run: npm --prefix functions run build
 
       - name: Run Solana, Crypto, x402/MPP, agent endpoint, Agent Readiness & Fuzz tests
-        run: node --test tests/solana.test.mjs tests/crypto.test.mjs tests/x402.test.mjs tests/agent-endpoint.test.mjs tests/agent-readiness.test.mjs tests/fuzz.test.mjs
+        run: node --test tests/solana.test.mjs tests/solana-rpc.test.mjs tests/crypto.test.mjs tests/x402.test.mjs tests/agent-endpoint.test.mjs tests/agent-readiness.test.mjs tests/fuzz.test.mjs
 
       - name: Run npm dependency audit (high/critical summary)
         id: npm_audit

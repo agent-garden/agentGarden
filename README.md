@@ -38,9 +38,15 @@ Live: https://agentgarden.org · Firebase project `studio-8024979567-b295c` · A
 | `ADMIN_EMAILS` | Comma-separated verified emails auto-promoted to admin on sign-in |
 | `GEMINI_API_KEY` | Gemini embeddings for semantic search & memory sync |
 | `TYPESAFE_API_KEY` | Jev (TypeSafe AI) relevance re-ranking & prompt-injection security audits |
-| `SOLANA_RPC_URL` | Server-side Solana RPC endpoint (proxied safely at `/api/v1/solana/rpc`) |
-| `NEXT_PUBLIC_SOLANA_WS_URL` | Solana WebSocket endpoint for wallet confirmation tracking |
+| `SOLANA_RPC_URL` | Private, runtime-only HTTPS endpoint for server reads and verification |
+| `NEXT_PUBLIC_SOLANA_WS_URL` | Browser-visible WebSocket endpoint. The mainnet wallet proxy also uses this restricted website key for Helius HTTPS requests. |
 | `CRON_SECRET` | Bearer secret authenticating Cloud Scheduler calls to `POST /api/cron/market` |
+
+Use separate Helius keys for the two endpoints. Restrict the website key to approved
+origins. Treat every `NEXT_PUBLIC_` value as public. Leave `NEXT_PUBLIC_SOLANA_RPC_URL`
+unset so browser HTTP requests pass through the rate-limited site proxy. After
+rotating either key, update its version pin in `apphosting.yaml` and verify the
+serving revision before retiring the previous version.
 
 ```sh
 firebase apphosting:secrets:set <SECRET_NAME> --project studio-8024979567-b295c
