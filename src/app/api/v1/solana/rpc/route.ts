@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getServerSolanaRpcUrl } from '@/lib/solana-server';
+import { fetchSolanaRpc, getBrowserRpcUrl, getPublicClusterRpcUrl } from '@/lib/solana-rpc';
 import { enforceIpRateLimit, SearchRateLimitError } from '@/lib/search-guard';
 
 /**
@@ -66,6 +66,7 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: 'Invalid batch size' }, { status: 400 });
   }
 
+  let readOnly = true;
   for (const item of items) {
     const method = (item as { method?: unknown })?.method;
     if (typeof method !== 'string' || !ALLOWED_METHODS.has(method)) {
@@ -74,6 +75,7 @@ export async function POST(req: NextRequest) {
         { status: 403 }
       );
     }
+    if (method === 'sendTransaction' || method === 'simulateTransaction') readOnly = false;
   }
 
   const siteUrl = (process.env.NEXT_PUBLIC_SITE_URL || 'https://agentgarden.org').replace(/\/$/, '');
@@ -85,15 +87,18 @@ export async function POST(req: NextRequest) {
   };
 
   try {
-    let upstream = await fetch(getServerSolanaRpcUrl(), {
+    const endpoint = getBrowserRpcUrl();
+    const publicRpc = getPublicClusterRpcUrl();
+    let upstream = await fetchSolanaRpc(endpoint, {
       method: 'POST',
       headers: rpcHeaders,
       body: JSON.stringify(payload),
       cache: 'no-store',
       signal: AbortSignal.timeout(8000),
     });
-    if (upstream.status === 403 && process.env.SOLANA_RPC_URL) {
-      upstream = await fetch('https://api.mainnet-beta.solana.com', {
+    if (upstream.status === 403 && readOnly && endpoint !== publicRpc) {
+      console.warn('Browser RPC access denied. Retrying a read on the public cluster endpoint.');
+      upstream = await fetchSolanaRpc(publicRpc, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'User-Agent': 'AgentGarden-RPC/2.1' },
         body: JSON.stringify(payload),
@@ -101,13 +106,18 @@ export async function POST(req: NextRequest) {
         signal: AbortSignal.timeout(8000),
       });
     }
-    const text = await upstream.text();
-    return new NextResponse(text, {
+    if (!upstream.ok) {
+      return NextResponse.json(
+        { jsonrpc: '2.0', id: null, error: { code: -32603, message: 'Upstream RPC unavailable' } },
+        { status: upstream.status >= 400 ? upstream.status : 502 }
+      );
+    }
+    return new NextResponse(upstream.body, {
       status: upstream.status,
       headers: { 'Content-Type': 'application/json' },
     });
-  } catch (err) {
-    console.error('Solana RPC proxy error:', err);
+  } catch {
+    console.error('Solana RPC proxy unavailable');
     return NextResponse.json(
       { jsonrpc: '2.0', id: null, error: { code: -32603, message: 'Upstream RPC unavailable' } },
       { status: 502 }

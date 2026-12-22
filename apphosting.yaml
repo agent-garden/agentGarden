@@ -50,12 +50,14 @@ env:
   # Deposits into the platform wallet stay off unless this is set to "on" (licensed operation only).
   # - variable: SOLANA_CUSTODIAL_DEPOSITS
   #   value: "off"
+  # Keep the private RPC credential runtime-only. Rotate independently of the browser key.
   - variable: SOLANA_RPC_URL
-    secret: SOLANA_RPC_URL
+    secret: SOLANA_RPC_URL@2
     availability:
       - RUNTIME
+  # This restricted website credential is browser-visible and also serves the public RPC proxy.
   - variable: NEXT_PUBLIC_SOLANA_WS_URL
-    secret: NEXT_PUBLIC_SOLANA_WS_URL
+    secret: NEXT_PUBLIC_SOLANA_WS_URL@1
     availability:
       - BUILD
       - RUNTIME
