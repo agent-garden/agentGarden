@@ -78,6 +78,10 @@
     "@grpc/grpc-js": "^1.13.6",
     "next": {
       "postcss": "$postcss"
-    }
+    },
+    "@solana/web3.js": {
+      "jayson": "5.1.0"
+    },
+    "uuid@9": "11.1.1"
   }
 }
