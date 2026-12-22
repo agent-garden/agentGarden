@@ -20,5 +20,13 @@
   "optionalDependencies": {
     "@ledgerhq/hw-app-solana": "^7.13.0",
     "@ledgerhq/hw-transport-node-hid": "^6.33.5"
+  },
+  "overrides": {
+    "@coral-xyz/anchor": {
+      "toml": "^5.0.1"
+    },
+    "mocha": {
+      "serialize-javascript": "^7.1.5"
+    }
   }
 }
