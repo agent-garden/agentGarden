@@ -42,10 +42,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
-import { checkGenesis, checkNetwork, checkRpcUrl, defaultSigner, parseCap } from './deployment-settings.mjs';
+import { checkGenesis, checkNetwork, defaultSigner, parseCap } from './deployment-settings.mjs';
+import { operatorConnection } from './operator-rpc.mjs';
 import {
   clusterApiUrl,
-  Connection,
   Keypair,
   PublicKey,
   Transaction,
@@ -79,8 +79,7 @@ if (!command || command === 'help') {
 const cluster = flags.cluster;
 if (!['mainnet-beta', 'devnet', 'testnet', 'localnet'].includes(cluster)) die('Pass --cluster mainnet-beta, devnet or localnet.');
 const rpcUrl = flags.rpc || process.env.SOLANA_RPC_URL || (cluster === 'localnet' ? 'http://127.0.0.1:8899' : clusterApiUrl(cluster));
-checkRpcUrl(rpcUrl, cluster);
-const conn = new Connection(rpcUrl, 'confirmed');
+const conn = operatorConnection(rpcUrl, cluster);
 await checkGenesis(conn, cluster);
 
 const programId = new PublicKey(flags.program ||

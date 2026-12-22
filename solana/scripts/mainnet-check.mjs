@@ -4,9 +4,10 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import {
-  ComputeBudgetProgram, Connection, PublicKey, SystemProgram, TransactionInstruction, TransactionMessage,
+  ComputeBudgetProgram, PublicKey, SystemProgram, TransactionInstruction, TransactionMessage,
   VersionedTransaction,
 } from '@solana/web3.js';
+import { operatorConnection } from './operator-rpc.mjs';
 
 const read = file => readFileSync(new URL('../target/' + file, import.meta.url));
 const args = process.argv.slice(2);
@@ -32,7 +33,8 @@ if (payer) {
 }
 const enableV3 = new PublicKey('5cC3foj77CWun58pC51ebHFUWavHWKarWyR5UUik7dnC');
 const disableLegacy = new PublicKey('B8JJXCy5amZyWG9r7EnUYLwzXSXTxG7GZ1qZ1qggo83g');
-const rpc = new Connection('https://api.mainnet-beta.solana.com', 'finalized');
+const rpc = operatorConnection(process.env.SOLANA_RPC_URL || 'https://api.mainnet-beta.solana.com',
+  'mainnet-beta', { commitment: 'finalized' });
 assert.equal(await rpc.getGenesisHash(), '5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d');
 const { context, value } = await rpc.getMultipleAccountsInfoAndContext(
   [program, programData, config, enableV3, disableLegacy, ...(payer ? [payer] : [])]);

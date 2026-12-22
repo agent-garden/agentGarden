@@ -13,7 +13,6 @@
 import fs from 'node:fs';
 import { createHash } from 'node:crypto';
 import {
-  Connection,
   Keypair,
   sendAndConfirmTransaction,
   SystemProgram,
@@ -22,6 +21,7 @@ import {
 } from '@solana/web3.js';
 
 import { checkNetwork, defaultSigner, deploymentSettings, verifyReleaseFiles } from './deployment-settings.mjs';
+import { operatorConnection } from './operator-rpc.mjs';
 
 const [cluster, treasuryAddress, programAddress] = process.argv.slice(2);
 if (cluster === 'mainnet-beta') verifyReleaseFiles();
@@ -34,7 +34,7 @@ const authority = Keypair.fromSecretKey(Uint8Array.from(secret));
 
 const settings = deploymentSettings({ cluster, treasuryAddress, programAddress, payer: authority.publicKey });
 const { programId, treasury, configPda, programData, attestor, maxBudgetLamports } = settings;
-const connection = new Connection(settings.rpcUrl, 'confirmed');
+const connection = operatorConnection(settings.rpcUrl, settings.cluster);
 await checkNetwork(connection, settings);
 
 const LEN_V1 = 84;

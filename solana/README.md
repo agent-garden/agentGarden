@@ -57,6 +57,28 @@ node scripts/mainnet-check.mjs
   sBPF gates and absence of existing escrow accounts. It fetches rent and fee quotes without
   sending the program or signing transactions. The check stops if a first deployment no longer applies.
 
+### Check the dedicated RPC after deployment
+
+Run `npm run rpc:check` from this directory with Node.js 24, dependencies installed
+and a gcloud login with read access to the serving revision and its RPC secret.
+It reads the version bound to the revision receiving all production traffic.
+It checks Helius directly for the mainnet genesis hash, finalized program bytes
+and platform account. It also makes a fresh read-only account lookup through the
+production backend. It never loads a signer, submits a transaction or switches to
+a public provider. A successful result does not enable website escrow.
+
+The dedicated endpoint expects the AgentGarden site origin. The Node tools supply
+the production headers only to the configured Helius mainnet host and poll for
+confirmation over HTTP. If confirmation is uncertain, check the printed signature
+and finalized state before retrying. Keep RPC credentials out of command arguments,
+shell history, logs and GitHub.
+
+For ordinary read-only checks the native CLI can use the website proxy. For example,
+`solana --url https://agentgarden.org/api/v1/solana/rpc genesis-hash` should return
+the mainnet hash. The proxy can fall back to public RPC on a 403, so use
+`npm run rpc:check` to verify dedicated access. A native program upload needs a
+CLI-compatible endpoint. Never use the website proxy for deployment.
+
 ### Interpreting the estimate
 
 All amounts are in lamports. Divide by 1,000,000,000 to get SOL. `locked` includes Program,

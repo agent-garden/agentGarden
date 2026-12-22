@@ -62,11 +62,13 @@ export function parseCap(value = '2') {
 
 export function checkRpcUrl(rpcUrl, cluster) {
   if (cluster !== 'localnet' && !Object.hasOwn(GENESIS, cluster)) throw new Error('Unsupported Solana cluster.');
+  if (!URL.canParse(rpcUrl)) throw new Error('Invalid Solana RPC URL.');
   const url = new URL(rpcUrl);
   if (cluster === 'localnet' && !['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname)) {
     throw new Error('Use a loopback RPC for localnet.');
   }
   if (cluster === 'mainnet-beta' && url.protocol !== 'https:') throw new Error('Use HTTPS for mainnet.');
+  return url;
 }
 
 export function deploymentSettings({ cluster, treasuryAddress, programAddress, payer }, env = process.env,

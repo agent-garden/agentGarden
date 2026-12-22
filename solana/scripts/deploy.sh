@@ -17,6 +17,8 @@ esac
 DEFAULT_RPC="https://api.${CLUSTER}.solana.com"
 if [[ "$CLUSTER" == localnet ]]; then DEFAULT_RPC="http://127.0.0.1:8899"; fi
 export SOLANA_RPC_URL="${SOLANA_RPC_URL:-${NEXT_PUBLIC_SOLANA_RPC_URL:-$DEFAULT_RPC}}"
+# The native uploader cannot set AgentGarden's Origin and passes its URL in argv.
+node --input-type=module -e 'import { checkUploadRpc } from "./scripts/operator-rpc.mjs"; checkUploadRpc(process.env.SOLANA_RPC_URL)'
 if [[ "$CLUSTER" == mainnet-beta ]]; then
   key_dir="$HOME/.config/agent-garden/mainnet"
   if [[ -n "${SOLANA_KEYPAIR:-}" && "$SOLANA_KEYPAIR" != "$key_dir/deployer-keypair.json" ]]; then
