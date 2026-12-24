@@ -160,3 +160,120 @@ test('blocked script, missing runtime and SDK errors never attach a failing prov
     assert.deepEqual(f.warnings, [['Firebase App Check monitoring is unavailable in this browser.']]);
   }
 });
+
+// Exercise the real bootstrap and session listener. In Firebase Auth the first
+// getAuth call can start the account lookup before any observer is registered.
+function authFixture(options) {
+  const f = fixture(options);
+  const app = {}, auth = { app }, starts = [];
+  let next, fail, stops = 0;
+  const sdk = {
+    getAuth(source) {
+      assert.equal(source, app);
+      starts.push(f.calls.some(([registered]) => registered === source));
+      return auth;
+    },
+    onAuthStateChanged(instance, listener, error) {
+      assert.equal(instance, auth);
+      next = listener;
+      fail = error;
+      return () => { stops++; };
+    },
+  };
+  function load(file) {
+    const text = readFileSync(new URL('../src/firebase/' + file, import.meta.url), 'utf8');
+    const { outputText } = ts.transpileModule(text, {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+    });
+    const exports = {};
+    runInNewContext(outputText, {
+      exports,
+      require(name) {
+        if (name === './app-check') return { subscribeAfterAppCheck: f.subscribe };
+        if (name === 'firebase/auth') return sdk;
+        if (name === 'firebase/app') return { getApps: () => [app], getApp: () => app };
+        if (name === 'firebase/firestore') return { getFirestore: () => ({ app }) };
+        return {}; // Unrelated re-exports from the Firebase entry point.
+      },
+    });
+    return exports;
+  }
+  const services = load('index.ts').initializeFirebase();
+  assert.equal(services.firestore.app, app);
+  assert.deepEqual(starts, []);
+  const { listenToAuth } = load('auth-session.ts');
+  return {
+    ...f, app, auth, starts, listen: publish => listenToAuth(app, publish),
+    emit: user => next(user), reject: error => fail(error), stops: () => stops,
+  };
+}
+
+test('session restoration waits for registration across remounts, then publishes sign-in and sign-out', async () => {
+  const f = authFixture();
+  const sessions = [];
+  const cancel = f.listen(() => assert.fail('stale listener'));
+  cancel();
+  const stop = f.listen(session => sessions.push(session));
+  const ready = f.start(f.app);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(f.starts, []);
+  assert.equal(sessions.length, 0);
+  f.window.grecaptcha = { enterprise };
+  f.scripts[0].onload();
+  await ready;
+  assert.deepEqual(f.starts, [true]);
+  assert.equal(sessions.length, 0);
+  const user = {};
+  f.emit(user);
+  f.emit(null);
+  assert.equal(sessions[0].auth, f.auth);
+  assert.equal(sessions[0].user, user);
+  assert.equal(sessions[1].user, null);
+  assert.equal(sessions[1].auth, f.auth);
+  stop();
+  stop();
+  assert.equal(f.stops(), 1);
+});
+
+test('saved sessions survive blocked and stalled scripts without duplicate observers on late startup', async () => {
+  for (const mode of ['blocked', 'stalled']) {
+    const f = authFixture();
+    const sessions = [];
+    const stop = f.listen(session => sessions.push(session));
+    if (mode === 'blocked') f.scripts[0].onerror();
+    else {
+      const [[release, delay]] = f.timers;
+      assert.ok(delay > 0 && delay <= 5000);
+      release();
+    }
+    await f.start(f.app);
+    assert.deepEqual(f.starts, [false]);
+    const user = {};
+    f.emit(user);
+    assert.equal(sessions[0].user, user);
+    if (mode === 'stalled') {
+      f.window.grecaptcha = { enterprise };
+      f.scripts[0].onload();
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(f.calls.length, 1);
+      assert.equal(f.starts.length, 1);
+    }
+    stop();
+    assert.equal(f.stops(), 1);
+  }
+});
+
+test('without monitoring, Auth initializes immediately and retains errors for the UI', () => {
+  const f = authFixture({ origin: 'http://localhost:9002' });
+  let session;
+  const stop = f.listen(value => { session = value; });
+  assert.deepEqual(f.starts, [false]);
+  const error = new Error('session failed');
+  f.reject(error);
+  assert.equal(session.auth, f.auth);
+  assert.equal(session.user, null);
+  assert.equal(session.userError, error);
+  assert.equal(f.scripts.length, 0);
+  stop();
+  assert.equal(f.stops(), 1);
+});

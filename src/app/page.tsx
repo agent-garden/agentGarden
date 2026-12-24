@@ -118,7 +118,7 @@ export default function Home() {
           <Button asChild variant="ghost" className="rounded-full">
             <Link href="/search"><SearchIcon className="w-4 h-4 mr-2" />Directory</Link>
           </Button>
-          {user ? (
+          {user && auth ? (
             <>
               <CreateGardenDialog />
               <Dialog open={isGardenerNoteOpen} onOpenChange={setIsGardenerNoteOpen}>

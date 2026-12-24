@@ -25,7 +25,7 @@ import { useAuth, useUser } from '@/firebase';
 import { initiateEmailSignIn, initiateEmailSignUp } from '@/firebase/non-blocking-login';
 import { useToast } from '@/hooks/use-toast';
 import { checkInviteCode, completeSignup, getProfileStatus } from '@/app/actions/onboarding';
-import { GoogleAuthProvider, sendEmailVerification, sendPasswordResetEmail, signInWithPopup, signOut } from 'firebase/auth';
+import { type Auth, GoogleAuthProvider, sendEmailVerification, sendPasswordResetEmail, signInWithPopup, signOut } from 'firebase/auth';
 import { RequestInviteDialog } from '@/components/request-invite-dialog';
 
 const authSchema = z.object({
@@ -34,16 +34,25 @@ const authSchema = z.object({
   inviteCode: z.string().optional(),
 });
 
-function AuthPageContent() {
-  const searchParams = useSearchParams();
-  const code = searchParams.get('code') || '';
-  return <AuthForm key={code} urlCode={code} redirect={searchParams.get('redirect') || '/'} />;
+function AuthLoading() {
+  return (
+    <div className="min-h-screen flex items-center justify-center">
+      <Loader2 className="w-10 h-10 animate-spin text-primary" />
+    </div>
+  );
 }
 
-function AuthForm({ urlCode, redirect }: { urlCode: string; redirect: string }) {
+function AuthPageContent() {
+  const searchParams = useSearchParams();
+  const auth = useAuth();
+  if (!auth) return <AuthLoading />;
+  const code = searchParams.get('code') || '';
+  return <AuthForm key={code} auth={auth} urlCode={code} redirect={searchParams.get('redirect') || '/'} />;
+}
+
+function AuthForm({ auth, urlCode, redirect }: { auth: Auth; urlCode: string; redirect: string }) {
   const router = useRouter();
   const { toast } = useToast();
-  const auth = useAuth();
   const { user, isUserLoading } = useUser();
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [activeTab, setActiveTab] = useState(urlCode ? 'signup' : 'login');
@@ -175,11 +184,7 @@ function AuthForm({ urlCode, redirect }: { urlCode: string; redirect: string }) 
   }
 
   if (isUserLoading || (user && isCheckingProfile && !needsInvite)) {
-    return (
-      <div className="min-h-screen flex items-center justify-center">
-        <Loader2 className="w-10 h-10 animate-spin text-primary" />
-      </div>
-    );
+    return <AuthLoading />;
   }
 
   return (
