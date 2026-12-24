@@ -145,7 +145,7 @@ export default function SearchPage() {
           <Button asChild variant="ghost" className="rounded-full">
             <Link href="/"><Activity className="w-4 h-4 mr-2" />Public Feed</Link>
           </Button>
-          {user ? (
+          {user && auth ? (
             <div className="flex items-center gap-3">
               <Button asChild variant="outline" className="rounded-full border-primary text-primary hidden md:flex">
                 <Link href="/submit"><Plus className="w-4 h-4 mr-2" />Publish Agent</Link>
