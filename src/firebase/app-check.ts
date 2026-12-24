@@ -193,17 +193,31 @@ export function startAppCheckMonitoring(app: FirebaseApp) {
   return pending;
 }
 
-export function subscribeAfterAppCheck(app: FirebaseApp, subscribe: () => () => void) {
+// Auth and Firestore can be enforced independently. In a preflight build
+// registration alone is insufficient: wait for a successful token event.
+// Never queue user actions (such as sign-ins or writes) behind this gate.
+export function subscribeAfterAppCheck(
+  app: FirebaseApp,
+  subscribe: () => () => void,
+  waitForToken = false,
+) {
   const pending = startAppCheckMonitoring(app);
   if (!pending) return subscribe();
 
   let cancelled = false;
   let unsubscribe: (() => void) | undefined;
+  let cancelWait: (() => void) | undefined;
   void pending.then(() => {
-    if (!cancelled) unsubscribe = subscribe();
+    if (cancelled) return;
+    if (waitForToken) {
+      cancelWait = verificationFor(app).whenReady(() => { unsubscribe = subscribe(); });
+    } else {
+      unsubscribe = subscribe();
+    }
   });
   return () => {
     cancelled = true;
+    cancelWait?.();
     unsubscribe?.();
     unsubscribe = undefined;
   };
@@ -266,5 +280,5 @@ export function subscribeToRead(
       cancel?.();
       stop();
     };
-  });
+  }, process.env.NEXT_PUBLIC_APP_CHECK_FIRESTORE_PREFLIGHT === 'true');
 }

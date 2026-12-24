@@ -79,4 +79,21 @@ Use an isolated browser routed exclusively to the local build, demo Auth and Fir
 - Reject a saved-account lookup in both flows. Firebase Auth 11 can silently clear the session. The user must sign in again after verification. For a separate rehearsal build, set `NEXT_PUBLIC_APP_CHECK_AUTH_PREFLIGHT=true` with monitoring configured. Block the script on a signed-in reload, confirm there is no lookup or private UI, then restore the script. Check that one verified lookup restores the same account without a second sign-in. Leave this build flag unset in production during monitoring. It delays Auth initialization and cannot change Firebase service enforcement.
 - Deny first document and collection listeners. Confirm the recovery prompt replaces false empty results, then unblock verification. Concurrent reads should share one fresh connection if the original stream predates App Check. Navigate away during recovery and confirm no stale listener returns. Persistent denials stop after one retry. Healthy clients with ordinary rules denials never retry.
 - Reject a note, message and endorsement. Verify no success notice or follow-up work, retained drafts, and no automatic resubmission. Manually resubmit after recovery.
-- Before considering service enforcement, repeat in a separate Firebase test project with real enforcement and review ordinary production traffic. If production sign-in or directory reads regress, revert the client release and confirm the prior build is serving with both services still in monitoring mode.
+- Before considering service enforcement, run the isolated checks below and review ordinary production traffic. If production sign-in or directory reads regress, revert the client release and confirm the prior build is serving with both services still in monitoring mode.
+
+### Test real enforcement in a separate Firebase project
+
+Keep production in monitoring mode. Use a dedicated web app, a score-based Enterprise key restricted to its QA domain, synthetic accounts, and an isolated database. Verify both the project ID and project number before changing any setting. In a private browser harness, substitute only the QA origin and public QA web configuration. Keep the production allowlist unchanged. Do not use debug tokens, emulator endpoints or mocked Firebase responses for this step.
+
+1. Start with both QA services in monitoring mode. Verify email login and a server read of a known test document with and without reCAPTCHA. Allow only a test user to write a designated fixture.
+2. Enforce Firestore in QA first. Allow for [propagation](https://firebase.google.com/docs/app-check/enable-enforcement). A fresh browser with reCAPTCHA blocked must report a denied read and the verified control must receive server data. A successful HTTP connection or the presence of an App Check header alone cannot establish this. Confirm a denied write stays absent after verification and succeeds only on manual resubmission.
+3. Enforce Auth in QA. Wait for a real unverified sign-in rejection, then check that verification alone does not resubmit credentials. Sign in manually, block the script on reload, and check the saved-session behavior. Use fresh browser contexts for cold-start tests because Firebase may reuse a valid cached token.
+4. Rebuild the QA client with the flags below. While blocked, confirm no account lookup or Firestore listener starts. Use **Retry verification** and require one verified account lookup restoring the same user and one verified listener returning the test document. Also interrupt the exchange after the script loads. Cancel an outstanding subscription and check it stays cancelled.
+5. Remove test accounts and data. Lock down the QA database and disable unused sign-in methods. Confirm production service modes and release settings separately.
+
+| QA build option | What waits for a token |
+| --- | --- |
+| `NEXT_PUBLIC_APP_CHECK_AUTH_PREFLIGHT=true` | The first Auth session lookup, which can otherwise clear the saved user on rejection |
+| `NEXT_PUBLIC_APP_CHECK_FIRESTORE_PREFLIGHT=true` | Document, collection and admin notification listeners |
+
+These flags are independent and require a configured provider on an allowed origin. They do not change server enforcement. Leave both unset in production during monitoring. One-off reads and user actions still surface their own errors. Never automatically resubmit credentials or a write.
