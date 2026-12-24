@@ -31,6 +31,7 @@ import { searchKnowledgeGraph } from '@/ai/flows/search-knowledge-graph';
 import { initializeFirebase, useUser } from '@/firebase';
 import { collection, query, where, getDocs, limit } from 'firebase/firestore';
 import { Badge } from '@/components/ui/badge';
+import { startAppCheckMonitoring } from '@/firebase/app-check';
 import { Button } from '@/components/ui/button';
 
 export function CommandPalette() {
@@ -74,6 +75,7 @@ export function CommandPalette() {
         const { firestore } = initializeFirebase();
         const gardensRef = collection(firestore, 'sub_gardens');
         const q = query(gardensRef, where('name', '>=', cleanQuery), limit(5));
+        await startAppCheckMonitoring(firestore.app);
         const snap = await getDocs(q);
         const gardens = snap.docs.map(d => ({ id: d.id, ...d.data() }));
         setResults(prev => ({ ...prev, gardens, agents: [], memories: [] }));

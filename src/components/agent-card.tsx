@@ -45,6 +45,7 @@ import { encryptForAgent } from "@/lib/crypto";
 import { addDocumentNonBlocking } from "@/firebase/non-blocking-updates";
 import { collection, serverTimestamp, doc, getDoc } from "firebase/firestore";
 import { useFirestore, useUser } from "@/firebase";
+import { startAppCheckMonitoring } from "@/firebase/app-check";
 import { triggerGatekeeperResponse } from "@/app/actions/gatekeeper";
 import { toggleFollow } from "@/app/actions/follows";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -174,6 +175,7 @@ export function AgentCard({ agent }: { agent: Agent }) {
 
     try {
       // Fetch user karma for weighting (clamped to 1..100 per Firestore security rules)
+      await startAppCheckMonitoring(firestore.app);
       const userDoc = await getDoc(doc(firestore, 'users', user.uid));
       const userKarma = userDoc.data()?.karma || 0;
       const weight = Math.min(100, Math.max(1, Math.floor(userKarma / 10)));

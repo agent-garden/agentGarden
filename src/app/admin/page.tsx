@@ -3,6 +3,7 @@
 
 import { useState, useEffect, useMemo } from 'react';
 import { useUser, useFirestore, useCollection, markMemoized, useDoc } from '@/firebase';
+import { subscribeAfterAppCheck } from '@/firebase/app-check';
 import { useRouter } from 'next/navigation';
 import { 
   ShieldCheck, 
@@ -107,7 +108,7 @@ export default function AdminPage() {
     const startTime = Date.now();
     
     // Listen for new invite requests
-    const unsubRequests = onSnapshot(collection(firestore, 'invite_requests'), (snapshot) => {
+    const unsubRequests = subscribeAfterAppCheck(firestore.app, () => onSnapshot(collection(firestore, 'invite_requests'), (snapshot) => {
       snapshot.docChanges().forEach((change) => {
         if (change.type === 'added') {
           const data = change.doc.data();
@@ -119,10 +120,10 @@ export default function AdminPage() {
           }
         }
       });
-    });
+    }));
 
     // Listen for new agents
-    const unsubAgents = onSnapshot(collection(firestore, 'agents'), (snapshot) => {
+    const unsubAgents = subscribeAfterAppCheck(firestore.app, () => onSnapshot(collection(firestore, 'agents'), (snapshot) => {
       snapshot.docChanges().forEach((change) => {
         if (change.type === 'added') {
           const data = change.doc.data();
@@ -134,7 +135,7 @@ export default function AdminPage() {
           }
         }
       });
-    });
+    }));
 
     return () => {
       unsubRequests();

@@ -4,6 +4,7 @@ import { useCallback, useEffect, useId, useState, type ReactNode } from 'react';
 import { getApp } from 'firebase/app';
 import type { User } from 'firebase/auth';
 import { getFunctions, httpsCallable } from 'firebase/functions';
+import { startAppCheckMonitoring } from '@/firebase/app-check';
 import './newsletter.css';
 
 type Campaign = {id: string; subject: string; text: string; audiences: string[]; status: string; version: number};
@@ -24,7 +25,10 @@ const resultLabels: Record<string, string> = {
 };
 
 async function call<T>(region: string, name: string, request: Record<string, unknown>) {
-  const result = await httpsCallable<Record<string, unknown>, T>(getFunctions(getApp(), region), name)(request);
+  const app = getApp();
+  // On a returning session, these reads can run as soon as Auth restores the user.
+  if (request.action === 'status' || request.action === 'list') await startAppCheckMonitoring(app);
+  const result = await httpsCallable<Record<string, unknown>, T>(getFunctions(app, region), name)(request);
   return result.data;
 }
 function errorMessage(error: unknown) {

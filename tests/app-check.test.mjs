@@ -12,11 +12,13 @@ const { outputText } = ts.transpileModule(source, {
 const enterprise = { ready: callback => callback(), render() {}, execute() {} };
 
 function fixture({ origin = 'https://agentgarden.org', key = ' fixture ', fail = false } = {}) {
-  const scripts = [], calls = [], warnings = [], imports = [];
+  const scripts = [], calls = [], warnings = [], imports = [], timers = new Map();
   const window = origin ? { location: { origin } } : undefined;
   const exports = {};
   runInNewContext(outputText, {
     exports, window,
+    setTimeout(fn, ms) { timers.set(fn, ms); return fn; },
+    clearTimeout(fn) { timers.delete(fn); },
     process: { env: { NEXT_PUBLIC_FIREBASE_APP_CHECK_SITE_KEY: key } },
     document: {
       createElement: tag => ({ tag }),
@@ -34,7 +36,8 @@ function fixture({ origin = 'https://agentgarden.org', key = ' fixture ', fail =
       };
     },
   });
-  return { start: exports.startAppCheckMonitoring, window, scripts, calls, warnings, imports };
+  return { start: exports.startAppCheckMonitoring, subscribe: exports.subscribeAfterAppCheck,
+    window, scripts, calls, warnings, imports, timers };
 }
 
 test('no SDK or script for SSR, missing configuration, local or untrusted origins', async () => {
@@ -79,6 +82,69 @@ test('www reuses an already loaded provider', async () => {
   await f.start({});
   assert.equal(f.scripts.length, 0);
   assert.equal(f.calls.length, 1);
+});
+
+test('subscriptions share startup, cancel stale sources and attach only after provider registration', async () => {
+  const f = fixture();
+  const app = {};
+  const events = [];
+  const listen = name => () => {
+    events.push([name, f.calls.length]);
+    return () => events.push(['stop', name]);
+  };
+  const stale = f.subscribe(app, listen('stale'));
+  const pending = f.start(app);
+  const stop = f.subscribe(app, listen('active'));
+  assert.equal(pending, f.start(app));
+  assert.equal(f.timers.size, 1);
+  stale();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(events, []);
+  f.window.grecaptcha = { enterprise };
+  f.scripts[0].onload();
+  await pending;
+  assert.equal(f.timers.size, 0);
+  assert.deepEqual(events, [['active', 1]]);
+  stop();
+  stop();
+  assert.deepEqual(events, [['active', 1], ['stop', 'active']]);
+});
+
+test('one bounded wait per app releases reads even if the script hangs and still accepts late readiness', async () => {
+  const f = fixture();
+  const app = {};
+  let reads = 0;
+  const stop = f.subscribe(app, () => { reads++; return () => {}; });
+  const [[release, delay]] = f.timers;
+  assert.ok(delay > 0 && delay <= 5000);
+  release();
+  await f.start(app);
+  assert.equal(reads, 1);
+  assert.equal(f.calls.length, 0);
+  f.window.grecaptcha = { enterprise };
+  f.scripts[0].onload();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.calls.length, 1);
+  assert.equal(reads, 1);
+  stop();
+});
+
+test('a blocked script releases pending reads and local subscriptions start synchronously', async () => {
+  for (const origin of ['https://agentgarden.org', 'http://localhost:9376']) {
+    const f = fixture({ origin });
+    const app = {};
+    let active = false;
+    const stop = f.subscribe(app, () => { active = true; return () => { active = false; }; });
+    if (origin.startsWith('https:')) {
+      assert.equal(active, false);
+      f.scripts[0].onerror();
+      await f.start(app);
+    }
+    assert.equal(active, true);
+    assert.equal(f.timers.size, 0);
+    stop();
+    assert.equal(active, false);
+  }
 });
 
 test('blocked script, missing runtime and SDK errors never attach a failing provider or log details', async () => {
