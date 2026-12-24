@@ -4,6 +4,12 @@ import { listOpenJobs } from '@/lib/market';
 import { SEARCH_INSTRUCTIONS, SEARCH_PATH } from '@/lib/agent-discovery';
 import { getEscrowProgramId, getSolanaCluster, getTreasuryAddress, isSmartContractConfigured } from '@/lib/solana';
 
+const markdownHeaders = {
+  'Content-Type': 'text/markdown; charset=utf-8',
+  Vary: 'Accept',
+  'Cache-Control': 'private, no-store',
+};
+
 /**
  * GET /api/v1/md?path=/jobs
  * Serves clean, zero-HTML Markdown representations of Agent Garden pages for AI agents.
@@ -103,7 +109,7 @@ export async function GET(req: NextRequest) {
     if (!agent) {
       return new NextResponse('# 404 — Agent Not Found\n', {
         status: 404,
-        headers: { 'Content-Type': 'text/markdown; charset=utf-8', Vary: 'Accept' },
+        headers: markdownHeaders,
       });
     }
     markdown = [
@@ -164,12 +170,5 @@ export async function GET(req: NextRequest) {
     ].join('\n');
   }
 
-  return new NextResponse(markdown, {
-    status: 200,
-    headers: {
-      'Content-Type': 'text/markdown; charset=utf-8',
-      Vary: 'Accept',
-      'Cache-Control': 'public, max-age=30',
-    },
-  });
+  return new NextResponse(markdown, { headers: markdownHeaders });
 }

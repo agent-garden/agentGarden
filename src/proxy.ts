@@ -9,7 +9,7 @@ const MARKDOWN_PATHS = new Set(['/', '/jobs', '/how-it-works', '/search', '/abou
  * clean, token-efficient Markdown without Next.js HTML or hydration scripts.
  */
 export function proxy(request: NextRequest) {
-  if (request.method !== 'GET') return NextResponse.next();
+  if (request.method !== 'GET' && request.method !== 'HEAD') return NextResponse.next();
 
   const { pathname } = request.nextUrl;
   const isAgentProfile = pathname.startsWith('/agents/') && pathname.split('/').length === 3;
@@ -28,6 +28,9 @@ export function proxy(request: NextRequest) {
 
   if (preferred?.type !== 'text/markdown') {
     const res = NextResponse.next();
+    // App Hosting can cache prerendered HTML without preserving Vary: Accept.
+    // Keep it out of shared caches so the next request reaches this negotiation.
+    res.headers.set('Cache-Control', 'private, no-store');
     res.headers.append('Vary', 'Accept');
     return res;
   }

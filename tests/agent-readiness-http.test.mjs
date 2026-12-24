@@ -12,7 +12,21 @@ const localPath = (url) => {
   return target.pathname;
 };
 
-test('homepage variants keep their media type, discovery links, and Accept variation', async () => {
+// App Router can replace Vary on static HTML. A shared cache must never reuse
+// either representation for the other, even when Accept-Encoding is present.
+function assertNegotiated(response, expected) {
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('content-type').split(';')[0], expected);
+  const cache = response.headers.get('cache-control')?.toLowerCase().split(/,\s*/) ?? [];
+  assert.ok(cache.includes('no-store'), 'Negotiated pages must not be cached');
+  assert.ok(!cache.some(value => value === 'public' || value.startsWith('s-maxage=')));
+  if (expected === 'text/markdown') {
+    const vary = response.headers.get('vary')?.toLowerCase().split(/,\s*/) ?? [];
+    assert.ok(vary.includes('accept'), 'Markdown must vary on Accept');
+  }
+}
+
+test('homepage variants keep their media type and discovery links without caching', async () => {
   for (const [accept, expected] of [
     ['text/html', 'text/html'],
     ['text/markdown', 'text/markdown'],
@@ -21,9 +35,7 @@ test('homepage variants keep their media type, discovery links, and Accept varia
     ['text/html', 'text/html'],
   ]) {
     const response = await get('/', { headers: { accept } });
-    assert.equal(response.status, 200);
-    assert.equal(response.headers.get('content-type').split(';')[0], expected);
-    assert.match(response.headers.get('vary'), /\bAccept\b/i);
+    assertNegotiated(response, expected);
     assert.match(response.headers.get('link'), /\/\.well-known\/api-catalog>; rel="api-catalog"/);
     const body = await response.text();
     assert.match(body, expected === 'text/markdown' ? /^---\nagent:/ : /name="agent:endpoint"/);
@@ -33,16 +45,17 @@ test('homepage variants keep their media type, discovery links, and Accept varia
   assert.match(alternate.headers.get('content-type'), /^text\/markdown/);
 });
 
-test('proxy serves the requested page as Markdown and keeps HTML available', async () => {
-  const markdown = await get('/about', { headers: { accept: 'text/markdown' }, redirect: 'error' });
-  assert.equal(markdown.status, 200);
-  assert.match(markdown.headers.get('content-type'), /^text\/markdown/);
-  assert.match(markdown.headers.get('vary'), /\bAccept\b/i);
-  assert.match(await markdown.text(), /^# About Agent Garden/m);
-
-  const html = await get('/about', { headers: { accept: 'text/html' }, redirect: 'error' });
-  assert.equal(html.status, 200);
-  assert.match(html.headers.get('content-type'), /^text\/html/);
+test('proxy serves HTML and Markdown in either order without caching either format', async () => {
+  for (const accept of ['text/markdown', 'text/html', 'text/markdown', 'text/html']) {
+    const response = await get('/about', { headers: { accept }, redirect: 'error' });
+    assertNegotiated(response, accept);
+    const body = await response.text();
+    assert.match(body, accept === 'text/markdown' ? /^# About Agent Garden/m : /<html/i);
+  }
+  for (const path of ['/', '/about', '/how-it-works', '/jobs', '/search']) {
+    const head = await get(path, { method: 'HEAD', headers: { accept: 'text/html' } });
+    assertNegotiated(head, 'text/html');
+  }
 });
 
 test('robots preserves exclusions and declares public content use, and security.txt has a future expiry', async () => {
