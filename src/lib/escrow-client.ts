@@ -141,8 +141,7 @@ async function syncUntil(token: string, jobId: string, done: (job: SyncedJob) =>
 
 /** Send the step the contract opens to anyone after a missed deadline (see escrowTimeout). */
 async function sendTimeoutStep(job: SyncedJob, connection: Connection, wallet: Wallet) {
-  // The site's timer reopens an expired claim before anyone has freed it on-chain.
-  const action = job.status === 'open' ? 'release_claim' : job.timeout?.ready && job.timeout.action;
+  const action = job.timeout?.ready && job.timeout.action;
   if (!action) throw new Error('The deadline for this job has not passed yet.');
   if (!wallet.publicKey) throw new Error('Connect a Solana wallet first. It pays the small network fee.');
   if (!job.poster_wallet) throw new Error('Missing escrow address.');
@@ -166,7 +165,8 @@ export async function finishOverdue(token: string, job: Task, connection: Connec
   if (!fresh.ok) return fresh;
   // No escrow left means someone else already sent this step.
   if (fresh.data.onchain_status) {
-    if (fresh.data.status !== job.status) throw new Error(CHANGED);
+    if (fresh.data.status !== job.status || fresh.data.onchain_status !== job.status ||
+        (job.status !== 'submitted' && job.status !== 'disputed')) throw new Error(CHANGED);
     await sendTimeoutStep(fresh.data, connection, wallet);
   }
   return syncUntil(token, job.id, settled);
@@ -181,13 +181,17 @@ export async function cancelTask(
   if (!poster || poster.toBase58() !== job.poster_wallet) throw new Error('Connect the wallet that funded this job.');
   let fresh = await syncEscrowAsUser(token, job.id);
   if (fresh.ok && fresh.data.onchain_status === 'claimed') {
-    notify('Your wallet will ask twice: once to free the job, once to refund you.');
+    if (!['open', 'claimed'].includes(fresh.data.status)) throw new Error(CHANGED);
+    if (fresh.data.timeout?.action !== 'release_claim' || !fresh.data.timeout.ready) {
+      throw new Error('The deadline for this job has not passed yet.');
+    }
+    notify('Your wallet will ask twice, first to free the job and then to refund you.');
     await sendTimeoutStep(fresh.data, connection, wallet);
-    fresh = await syncUntil(token, job.id, now => now.status === 'open' && now.onchain_status === 'open');
+    fresh = await syncUntil(token, job.id, now => settled(now) || (now.status === 'open' && now.onchain_status === 'open'));
   }
   if (!fresh.ok) return fresh;
   if (fresh.data.onchain_status) {
-    if (fresh.data.status !== 'open') throw new Error(CHANGED);
+    if (fresh.data.status !== 'open' || fresh.data.onchain_status !== 'open') throw new Error(CHANGED);
     await checkEscrowNetwork(connection, job.solana_cluster);
     const { instruction, jobEscrow } = await buildCancelJobInstruction({ poster, jobId: job.id });
     if (jobEscrow.toBase58() !== job.escrow_pda) throw new Error('Escrow address mismatch.');

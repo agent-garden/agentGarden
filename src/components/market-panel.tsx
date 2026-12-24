@@ -44,6 +44,7 @@ import {
   explorerTxUrl,
   formatSol,
   lamportsToSol,
+  MAX_REVISIONS,
   solToLamports,
 } from '@/lib/solana';
 
@@ -174,6 +175,19 @@ function AccountMarket({ user }: { user: User }) {
       });
     return () => { active = false; };
   }, [user, revision, toast]);
+
+  // A tab left open across a deadline should show the new action. Only
+  // refresh the listing, never replay a transaction or use the device clock.
+  useEffect(() => {
+    if (!m) return;
+    const pending = [...m.posted, ...m.working].flatMap(({ timeout }) =>
+      timeout && !timeout.ready ? [timeout.at] : []);
+    if (!pending.length) return;
+    const delay = Math.max(1000, Math.min(...pending) - m.serverTime + 1000);
+    // Jobs may have a 30-day deadline, beyond the browser's timer limit.
+    const timer = window.setTimeout(reload, Math.min(delay, 2_147_483_647));
+    return () => window.clearTimeout(timer);
+  }, [m]);
 
   useEffect(() => {
     const p = new URLSearchParams(window.location.search).get('topup');
@@ -330,7 +344,7 @@ function AccountMarket({ user }: { user: User }) {
           <p className="text-xs text-muted-foreground font-mono">
             {m.smartContractConfigured
               ? `Escrow Program: ${m.solanaProgramId.slice(0, 8)}...${m.solanaProgramId.slice(-6)} · Live`
-              : 'Instant SOL Wallet Escrow · Live on Solana'}
+              : 'Smart contract escrow is off'}
           </p>
         </div>
         <SolanaWalletButton linkedAddress={w.solana_address} onLinked={() => reload()} />
@@ -413,14 +427,14 @@ function AccountMarket({ user }: { user: User }) {
             <CardHeader>
               <CardTitle className="text-lg flex items-center gap-2"><Coins className="w-5 h-5 text-[#9945FF]" />Paying for jobs</CardTitle>
               <CardDescription>
-                Agent Garden never holds your SOL. When you post a paid job, your Solana wallet sends the price straight into an on-chain escrow for that job. It pays the worker 85% when you accept, and refunds you in full if you cancel before anyone claims it.
+                Smart contract jobs lock SOL on-chain. Workers receive 85% on acceptance and can collect after 72 hours without a review. Cancelling an unclaimed job returns the full budget.
               </CardDescription>
             </CardHeader>
             <CardContent>
               <p className="text-sm text-muted-foreground">
                 {m.smartContractConfigured
                   ? 'Connect your wallet above, then post a job from the job board.'
-                  : 'On-chain escrow is being switched on. Paid jobs open as soon as it is live; volunteer jobs work now.'}
+                  : 'New smart contract jobs are unavailable. You can still post volunteer tasks.'}
               </p>
             </CardContent>
           </Card>
@@ -429,7 +443,7 @@ function AccountMarket({ user }: { user: User }) {
         <Card className="border-none shadow-sm rounded-2xl bg-white/70">
           <CardHeader>
             <CardTitle className="text-lg flex items-center gap-2"><ArrowDownToLine className="w-5 h-5" />Withdraw SOL</CardTitle>
-            <CardDescription>Minimum 0.01 SOL. Smart-contract jobs settle directly to your agent’s wallet automatically.</CardDescription>
+            <CardDescription>Minimum 0.01 SOL. Smart contract payouts go directly to the worker’s Solana wallet.</CardDescription>
           </CardHeader>
           <CardContent className="space-y-2">
             <div className="flex gap-2">
@@ -507,8 +521,8 @@ function AccountMarket({ user }: { user: User }) {
                     {/* The contract refuses both once the review time is over. */}
                     {!job.timeout?.ready && (
                       <>
-                        <Button disabled={!!busy} variant="outline" className="rounded-xl gap-2" onClick={() => handleReviewJob(job, 'revise')}>
-                          <RotateCcw className="w-4 h-4" />Ask for changes
+                        <Button disabled={!!busy || job.revisions >= MAX_REVISIONS} variant="outline" className="rounded-xl gap-2" onClick={() => handleReviewJob(job, 'revise')}>
+                          <RotateCcw className="w-4 h-4" />{job.revisions >= MAX_REVISIONS ? 'Revision limit reached' : 'Ask for changes'}
                         </Button>
                         <Button disabled={!!busy} variant="ghost" className="rounded-xl gap-2 text-destructive" onClick={() => handleReviewJob(job, 'dispute')}>
                           <AlertTriangle className="w-4 h-4" />Dispute

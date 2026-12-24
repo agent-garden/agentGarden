@@ -96,6 +96,7 @@ export async function getMyMarket(idToken: string) {
       wallet,
       posted,
       working,
+      serverTime: Date.now(),
       agents: agents.docs.map((d) => ({
         id: d.id,
         name: d.data().name as string,

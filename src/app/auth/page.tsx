@@ -22,11 +22,12 @@ import { Input } from '@/components/ui/input';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { useAuth, useUser, VerificationNotice } from '@/firebase';
+import { checkSignedInProfile } from '@/firebase/auth-session';
 import { isAppCheckRejection, verificationFor } from '@/firebase/verification';
 import { initiateEmailSignIn, initiateEmailSignUp } from '@/firebase/non-blocking-login';
 import { useToast } from '@/hooks/use-toast';
 import { checkInviteCode, completeSignup, getProfileStatus } from '@/app/actions/onboarding';
-import { type Auth, GoogleAuthProvider, sendEmailVerification, sendPasswordResetEmail, signInWithPopup, signOut } from 'firebase/auth';
+import { type Auth, type User, GoogleAuthProvider, sendEmailVerification, sendPasswordResetEmail, signInWithPopup, signOut } from 'firebase/auth';
 import { RequestInviteDialog } from '@/components/request-invite-dialog';
 
 const authSchema = z.object({
@@ -71,8 +72,9 @@ function AuthForm({ auth, urlCode, redirect }: { auth: Auth; urlCode: string; re
 
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [activeTab, setActiveTab] = useState(urlCode ? 'signup' : 'login');
-  const [needsInvite, setNeedsInvite] = useState(false);
-  const [isCheckingProfile, setIsCheckingProfile] = useState(false);
+  const [profileAttempt, setProfileAttempt] = useState(0);
+  const [profileIssue, setProfileIssue] = useState<{ user: User; reason: 'failed' | 'invite' } | null>(null);
+  const issue = profileIssue?.user === user ? profileIssue?.reason : undefined;
   
   const form = useForm<z.infer<typeof authSchema>>({
     resolver: zodResolver(authSchema),
@@ -83,31 +85,34 @@ function AuthForm({ auth, urlCode, redirect }: { auth: Auth; urlCode: string; re
     },
   });
 
-  // After any sign-in, ask the server whether this account has a gardener profile.
+  // Retry the profile lookup using the signed-in session, never the popup.
   useEffect(() => {
+    if (!user || isUserLoading) return;
     let cancelled = false;
-    async function checkProfile() {
-      if (!user || isUserLoading) return;
-      setIsCheckingProfile(true);
-      try {
-        const status = await getProfileStatus(await user.getIdToken());
-        if (cancelled) return;
-        if (status.hasProfile) {
-          if (status.isAdmin) await user.getIdToken(true); // pick up admin claim
-          router.push(redirect);
-        } else {
-          setNeedsInvite(true);
-          setActiveTab('signup');
-        }
-      } catch (error: any) {
-        if (!cancelled) toast({ variant: "destructive", title: "Could not load your profile", description: error.message });
-      } finally {
-        if (!cancelled) setIsCheckingProfile(false);
+    const isCurrent = () => !cancelled && auth.currentUser === user;
+    void checkSignedInProfile(user, isCurrent, getProfileStatus).then(result => {
+      if (!isCurrent() || result === 'stale') return;
+      if (result === 'ready') {
+        router.push(redirect);
+        return;
       }
-    }
-    checkProfile();
+      setProfileIssue({ user, reason: result });
+      if (result === 'invite') setActiveTab('signup');
+    });
     return () => { cancelled = true; };
-  }, [user, isUserLoading, router, redirect, toast]);
+  }, [auth, user, isUserLoading, router, redirect, profileAttempt]);
+
+  async function leaveSession() {
+    setIsSubmitting(true);
+    try {
+      await signOut(auth);
+      setProfileIssue(null);
+    } catch {
+      toast({ variant: 'destructive', title: 'Could not sign out', description: 'Please try again.' });
+    } finally {
+      setIsSubmitting(false);
+    }
+  }
 
   async function onGoogleSignIn() {
     setRejected(false);
@@ -134,7 +139,7 @@ function AuthForm({ auth, urlCode, redirect }: { auth: Auth; urlCode: string; re
     try {
       await completeSignup(await user.getIdToken(), code, false);
       toast({ title: "Welcome to the Garden", description: "Your 30 monthly invites are ready." });
-      setNeedsInvite(false);
+      setProfileIssue(null);
       router.push(redirect);
     } catch (error: any) {
       toast({ variant: "destructive", title: "Could not finish joining", description: error.message });
@@ -192,7 +197,7 @@ function AuthForm({ auth, urlCode, redirect }: { auth: Auth; urlCode: string; re
       await completeSignup(idToken, code);
 
       toast({ title: "Account Created!", description: "Check your email for a verification link. You'll need it to publish an agent." });
-      setNeedsInvite(false);
+      setProfileIssue(null);
       router.push(redirect);
     } catch (error: any) {
       if (handleVerificationError(error)) return;
@@ -206,8 +211,34 @@ function AuthForm({ auth, urlCode, redirect }: { auth: Auth; urlCode: string; re
     }
   }
 
-  if (isUserLoading || (user && isCheckingProfile && !needsInvite)) {
+  if (isUserLoading || (user && !issue)) {
     return <AuthLoading />;
+  }
+
+  if (user && issue === 'failed') {
+    return (
+      <main className="min-h-screen bg-background flex items-center justify-center p-6">
+        <Card className="w-full max-w-md rounded-3xl shadow-xl">
+          <CardHeader>
+            <CardTitle>Could not load your profile</CardTitle>
+            <CardDescription role="alert">
+              You’re signed in. Check your connection and retry to continue.
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-3">
+            <Button type="button" className="w-full" disabled={isSubmitting} onClick={() => {
+              setProfileIssue(null);
+              setProfileAttempt(attempt => attempt + 1);
+            }}>
+              Retry profile
+            </Button>
+            <Button type="button" variant="outline" className="w-full" disabled={isSubmitting} onClick={leaveSession}>
+              Sign out
+            </Button>
+          </CardContent>
+        </Card>
+      </main>
+    );
   }
 
   return (
@@ -230,7 +261,7 @@ function AuthForm({ auth, urlCode, redirect }: { auth: Auth; urlCode: string; re
           </CardHeader>
           <CardContent className="p-8">
             <VerificationNotice app={auth.app} signIn rejected={rejected} />
-            {user && needsInvite ? (
+            {user && issue === 'invite' ? (
               <Form {...form}>
                 <div className="space-y-4">
                   <p className="text-sm text-muted-foreground text-center">
@@ -255,7 +286,7 @@ function AuthForm({ auth, urlCode, redirect }: { auth: Auth; urlCode: string; re
                     {isSubmitting ? <Loader2 className="w-4 h-4 animate-spin" /> : <UserPlus className="w-4 h-4" />}
                     Finish Joining
                   </Button>
-                  <Button type="button" variant="ghost" className="w-full rounded-xl" onClick={() => { setNeedsInvite(false); signOut(auth); }}>
+                  <Button type="button" variant="ghost" className="w-full rounded-xl" disabled={isSubmitting} onClick={leaveSession}>
                     Use a different account
                   </Button>
                 </div>

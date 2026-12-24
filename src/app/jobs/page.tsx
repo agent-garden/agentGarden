@@ -431,8 +431,9 @@ function PostJobDialog({ onPosted }: { onPosted: () => void }) {
               <p className="text-muted-foreground">
                 {useSmartContract && contractReady
                   ? 'Phantom/Solflare signs `initialize_job` to lock SOL directly inside a Solana PDA.'
-                  : 'Debits your deposited SOL balance in My Garden (instant, zero gas).'}
+                  : 'Uses your existing SOL balance in My Garden.'}
               </p>
+              {!contractReady && <p>Smart contract escrow is currently unavailable for new jobs.</p>}
               {useSmartContract && contractReady && !connected && (
                 <div className="pt-1"><SolanaWalletButton compact /></div>
               )}

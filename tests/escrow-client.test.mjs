@@ -172,8 +172,9 @@ test('each missed deadline opens one step, no earlier than the contract does', (
     [{ status: 'submitted', submitted_at: from }, 'accept_and_release', from + 72 * HOUR],
     [{ status: 'disputed', disputed_at: from }, 'expire_dispute', from + 14 * 24 * HOUR],
   ]) {
-    assert.deepEqual(sol.escrowTimeout(fields, at), { action, at, ready: false });
-    assert.deepEqual(sol.escrowTimeout(fields, at + 1), { action, at, ready: true });
+    const first = action === 'release_claim' ? at + 1000 : at;
+    assert.deepEqual(sol.escrowTimeout(fields, first - 1), { action, at, ready: false });
+    assert.deepEqual(sol.escrowTimeout(fields, first), { action, at, ready: true });
   }
   for (const status of ['open', 'completed', 'cancelled', 'refunded']) {
     assert.equal(sol.escrowTimeout({ status, claim_expires_at: 1, submitted_at: 1, disputed_at: 1 }), null);
@@ -213,7 +214,7 @@ test('when the worker is silent, the client frees the job and is refunded, even 
   assert.equal(notes.length, 1);
 
   // The site's timer reopened the job, but the escrow still holds the expired claim.
-  const reopened = lateJob({ status: 'open', onchain_status: 'claimed' }, poster);
+  const reopened = lateJob({ status: 'open', onchain_status: 'claimed', timeout: sol.escrowTimeout(expired) }, poster);
   await cancel(reopened);
   assert.deepEqual(names(reopened), ['release_claim', 'cancel_job']);
 
@@ -251,6 +252,22 @@ test('no wallet prompt before a deadline, for a changed or settled job, or from 
   // Jobs outside the contract keep their own cancel path.
   globalThis.testActions = { cancelJobAsUser: (...args) => args };
   assert.deepEqual(await cancel({ ...job, escrow_mode: 'wallet' }), ['token', jobId]);
+});
+
+test('a stale cancel or collection cannot prompt for a different transaction', async () => {
+  const cancel = late => client.cancelTask('token', late.listing, connection, late.wallet, () => {});
+  for (const fields of [
+    { status: 'open', onchain_status: 'submitted' },
+    { status: 'submitted', submitted_at: Date.now() - 73 * HOUR, onchain_status: 'claimed' },
+    { status: 'open', onchain_status: 'claimed', timeout: null },
+  ]) {
+    const late = lateJob(fields, poster);
+    await assert.rejects(cancel(late), /changed|not passed/);
+    assert.equal(late.sent.length, 0);
+  }
+  const changed = lateJob({ status: 'submitted', submitted_at: Date.now() - 73 * HOUR, onchain_status: 'disputed' }, worker);
+  await assert.rejects(client.finishOverdue('token', changed.listing, connection, changed.wallet), /changed/);
+  assert.equal(changed.sent.length, 0);
 });
 
 test('a refused transaction gives a short explanation instead of program logs', async t => {

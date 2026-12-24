@@ -385,7 +385,7 @@ test('either side can record late steps at once, and only finalized proof settle
     status: 'submitted', submit_tx: unpaid.previous, dispute_tx: null, submitted_at: Date.now() - 73 * 3_600_000,
   });
   history.set(unpaid.pda.toBase58(), [unpaid.previous]);
-  state = { status: 'submitted' };
+  state = { status: 'submitted', submitted_at: Math.floor(Date.now() / 1000) - 73 * 3600 };
   const collect = uid => market.syncEscrow(user(uid), unpaid.id);
   const waiting = await collect('worker-' + unpaid.id);
   assert.equal(waiting.status, 'submitted');
@@ -416,6 +416,10 @@ test('either side can record late steps at once, and only finalized proof settle
   const reopened = await client();
   assert.equal(reopened.status, 'open');
   assert.equal(reopened.onchain_status, 'claimed');
+  assert.equal(reopened.timeout.action, 'release_claim');
+  assert.equal(reopened.timeout.ready, true);
+  state = { status: 'claimed', claimed_at: Math.floor(Date.now() / 1000), deadline_secs: 3600 };
+  assert.equal((await client()).timeout.ready, false);
   // One refresh catches up with both transactions, however late it comes.
   const free = await sol.buildReleaseClaimInstruction({ poster, caller: poster, jobId: late.id });
   const freed = signature();
@@ -432,6 +436,33 @@ test('either side can record late steps at once, and only finalized proof settle
   // Jobs outside the contract have nothing to refresh.
   await late.ref.update({ escrow_mode: 'wallet' });
   await assert.rejects(client(), { status: 403 });
+});
+
+test('late delivery and dispute reports keep their finalized deadlines', async t => {
+  const { id, ref, pda, previous } = await disputed(false);
+  const submit = signature(), dispute = signature();
+  const text = 'Completed task';
+  const hash = await sol.deliverableHashHex(text, '');
+  const delivery = await sol.buildSubmitWorkInstruction({ poster, worker, jobId: id, deliverableHashHex: hash });
+  const complaint = await sol.buildDisputeJobInstruction({ poster, jobId: id });
+  const seconds = Math.floor(Date.now() / 1000) - 7200;
+  await ref.update({ status: 'claimed', claim_tx: previous, dispute_tx: null, claim_confirmed: true });
+  finalized(submit, worker, [delivery.instruction], {});
+  chain.get(submit).blockTime = seconds;
+  history.set(String(pda), [submit, previous]);
+  t.mock.method(require('@/lib/solana-server'), 'fetchOnChainJobEscrow', async () => ({
+    state: { status: 'submitted', worker: String(worker), deliverable_hash: hash, submitted_at: seconds },
+  }));
+  const delivered = await market.submitWork({ kind: 'agent', agentId: 'agent-' + id }, id, { text, submit_tx: submit });
+  assert.equal(delivered.timeout.at, (seconds + 72 * 3600) * 1000);
+  assert.equal((await ref.get()).get('submitted_at'), seconds * 1000);
+
+  finalized(dispute, poster, [complaint.instruction], {});
+  chain.get(dispute).blockTime = seconds + 1200;
+  history.set(String(pda), [dispute, submit, previous]);
+  const opened = await market.reviewWork({ kind: 'user', uid: 'poster-' + id }, id, 'dispute', 'incomplete', { tx_signature: dispute });
+  assert.equal(opened.timeout.at, (seconds + 1200 + 14 * 86400) * 1000);
+  assert.equal((await ref.get()).get('disputed_at'), (seconds + 1200) * 1000);
 });
 
 test('recovered revision and dispute allow matching feedback once, without double-counting', async () => {

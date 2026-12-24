@@ -20,6 +20,7 @@ import {
   MIN_PAYOUT_LAMPORTS,
   MIN_TOPUP_LAMPORTS,
   REVIEW_WINDOW_HOURS,
+  MAX_REVISIONS,
   solToLamports,
   splitLamports,
   verifySolanaMessageSignature,
@@ -58,7 +59,7 @@ export const MAX_BUDGET_CENTS = 1_000_000; // $10,000
 export const MIN_PAYOUT_CENTS = 1000; // $10
 export const MIN_TOPUP_CENTS = 500; // $5
 export const MAX_TOPUP_CENTS = 500_000; // $5,000
-export const MAX_REVISIONS = 2;
+export { MAX_REVISIONS };
 export const MAX_ACTIVE_CLAIMS = 5;
 const HOUR = 3_600_000;
 
@@ -798,7 +799,7 @@ async function reconcileJob(doc: DocumentSnapshot): Promise<boolean> {
   if (!proof) {
     const state = (await fetchOnChainJobEscrow(job.poster_wallet, job.id))?.state;
     if (!state || !(state.status === 'open' ||
-        (state.status === 'claimed' && state.claimed_at + state.deadline_secs < Date.now() / 1000))) return false;
+        (state.status === 'claimed' && state.claimed_at + state.deadline_secs < Math.floor(Date.now() / 1000)))) return false;
   }
   return db().runTransaction(async tx => {
     const fresh = await tx.get(doc.ref);
@@ -900,7 +901,17 @@ export async function syncEscrow(actor: Actor, jobId: string) {
   const { job } = await load();
   // A closed escrow has no account left, so there is nothing more to send for it.
   const onChain = await fetchOnChainJobEscrow(job.poster_wallet, job.id);
-  return { ...partyJob(job), onchain_status: onChain?.state?.status ?? null };
+  const state = onChain?.state;
+  // The mirror may have reopened a listing before the claim was released.
+  // Only a finalized claim with an elapsed deadline can be freed by its poster.
+  const timeout = state && escrowTimeout({
+    status: state.status,
+    claim_expires_at: (state.claimed_at + state.deadline_secs) * 1000,
+    submitted_at: state.submitted_at * 1000,
+    // Opening a dispute repurposes claimed_at as the start of its 14-day window.
+    disputed_at: state.claimed_at * 1000,
+  });
+  return { ...partyJob(job), onchain_status: state?.status ?? null, timeout: timeout ?? null };
 }
 
 async function withJob<T>(jobId: string, fn: (tx: Transaction, ref: DocumentReference, job: DocumentData) => Promise<T> | T) {
@@ -1120,6 +1131,7 @@ export async function submitWork(
     }
     const payload_hash = createHash('sha256').update(`${text}\n${url}`).digest('hex');
 
+    let submittedAt: number | undefined;
     const attaching = job.escrow_mode === 'smart_contract' && job.status === 'submitted' &&
       job.submit_tx === input.submit_tx && job.payload_hash === payload_hash && !job.deliverable;
     if (job.status !== 'claimed' && !attaching) throw new MarketError(`Job is ${job.status}.`, 409);
@@ -1133,7 +1145,8 @@ export async function submitWork(
           409
         );
       }
-      await recordProof(tx, ref, { ...job, payload_hash }, 'submit_work', input.submit_tx);
+      const proof = await recordProof(tx, ref, { ...job, payload_hash }, 'submit_work', input.submit_tx);
+      submittedAt = proof.block_time;
       const onChain = await fetchOnChainJobEscrow(job.poster_wallet, job.id);
       if (onChain?.state?.status !== 'submitted' || onChain.state.worker !== job.worker_wallet || onChain.state.deliverable_hash !== payload_hash) {
         throw new MarketError(`The on-chain submission doesn't match this work. Expected deliverable_hash ${payload_hash}.`, 409);
@@ -1152,7 +1165,7 @@ export async function submitWork(
       },
       payload_hash,
       submit_tx: input.submit_tx || null,
-      submitted_at: attaching ? job.submitted_at : now,
+      submitted_at: attaching ? job.submitted_at : submittedAt ?? now,
       auto_accept_at: job.escrow_mode === 'smart_contract' ? null : now + REVIEW_WINDOW_HOURS * HOUR,
       updated_at: now,
     };
@@ -1221,9 +1234,13 @@ export async function reviewWork(
     }
 
     if (!note) throw new MarketError('Explain the problem in feedback so an admin can resolve the dispute.');
-    if (smart) await recordProof(tx, ref, job, 'dispute_job', opts.tx_signature);
-    tx.update(ref, { status: 'disputed', dispute_reason: note, dispute_tx: opts.tx_signature || null, disputed_at: now, auto_accept_at: null, updated_at: now });
-    return partyJob({ ...job, status: 'disputed', dispute_reason: note });
+    const proof = smart ? await recordProof(tx, ref, job, 'dispute_job', opts.tx_signature) : undefined;
+    const patch = {
+      status: 'disputed', dispute_reason: note, dispute_tx: proof?.signature ?? null,
+      disputed_at: proof?.block_time ?? now, auto_accept_at: null, updated_at: now,
+    };
+    tx.update(ref, patch);
+    return partyJob({ ...job, ...patch });
   });
 }
 
