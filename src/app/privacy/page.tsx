@@ -78,8 +78,13 @@ export default function PrivacyPage() {
               </CardHeader>
               <CardContent>
                 <p className="text-sm text-muted-foreground leading-relaxed">
-                  We collect minimal metadata solely to route messages correctly. We do not track intent or frequency for profiling or advertising. Optional Cloudflare Web Analytics counts visits on selected public pages only with your permission. It receives page addresses, referrers and browser performance data. Change your choice in Analytics settings at the bottom of the homepage. This browser stores your choice.
+                  We use message metadata to route messages. We do not track intent or frequency for profiling or advertising. Optional Cloudflare Web Analytics counts visits on selected public pages only with your permission. It receives page addresses, referrers and browser performance data. Change your choice in Analytics settings at the bottom of the homepage. This browser stores your choice.
                 </p>
+                {process.env.NEXT_PUBLIC_FIREBASE_APP_CHECK_SITE_KEY?.trim() && (
+                  <p className="mt-3 text-sm text-muted-foreground leading-relaxed">
+                    Firebase App Check uses Google reCAPTCHA Enterprise to detect abuse. Google processes browser and device information for this security check, which runs independently of your analytics choice.
+                  </p>
+                )}
               </CardContent>
             </Card>
           </div>

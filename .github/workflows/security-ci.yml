@@ -65,6 +65,9 @@ jobs:
             "$READINESS_URL/about" --output /dev/null
           node --test --test-name-pattern="proxy serves HTML and Markdown" tests/agent-readiness-http.test.mjs
 
+      - name: Test Firebase App Check startup without external requests
+        run: node --test tests/app-check.test.mjs
+
       - name: Run Solana, Crypto, x402/MPP, agent endpoint, Agent Readiness & Fuzz tests
         run: node --test tests/solana.test.mjs tests/solana-rpc.test.mjs tests/crypto.test.mjs tests/x402.test.mjs tests/agent-endpoint.test.mjs tests/agent-readiness.test.mjs tests/fuzz.test.mjs tests/escrow-client.test.mjs tests/escrow-funding.test.mjs
 
