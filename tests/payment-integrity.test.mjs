@@ -8,7 +8,7 @@ import { createRequire, registerHooks } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 import bs58 from 'bs58';
-import { Keypair, PublicKey, SystemProgram, Transaction, TransactionInstruction } from '@solana/web3.js';
+import { ComputeBudgetProgram, Keypair, PublicKey, SystemProgram, Transaction, TransactionInstruction } from '@solana/web3.js';
 
 if (!/^127\.0\.0\.1:\d+$/.test(process.env.FIRESTORE_EMULATOR_HOST || '')) throw new Error('Local Firestore emulator required.');
 const require = createRequire(import.meta.url);
@@ -220,6 +220,28 @@ test('dispute proofs require the config PDA for new instructions and accept fina
   instruction.keys.pop();
   finalized(sig, poster, [instruction], {});
   assert.equal((await verify()).action, 'dispute_job');
+});
+
+test('proofs ignore a network fee and wallet safety checks but reject any other instruction', async () => {
+  const id = randomUUID();
+  const { instruction, jobEscrow } = await sol.buildDisputeJobInstruction({ poster, jobId: id });
+  const job = { id, escrow_pda: jobEscrow.toBase58(), poster_wallet: poster.toBase58(), solana_cluster: 'localnet' };
+  const sig = signature();
+  const verify = () => verifyEscrow(rpc, job, sig, 'dispute_job');
+  const other = programId => new TransactionInstruction({ programId, keys: [], data: Buffer.from([7]) });
+  const wallet = [
+    ComputeBudgetProgram.setComputeUnitPrice({ microLamports: 50_000 }), instruction,
+    other(new PublicKey('L2TExMFKdjpN9kozasaurPirfHy9P8sbXoAN1qA3S95')),
+  ];
+  finalized(sig, poster, wallet, {});
+  assert.equal((await verify()).action, 'dispute_job');
+  for (const extra of [
+    instruction, other(PublicKey.unique()),
+    SystemProgram.transfer({ fromPubkey: poster, toPubkey: worker, lamports: 1 }),
+  ]) {
+    finalized(sig, poster, [...wallet, extra], {});
+    await assert.rejects(verify(), /single escrow instruction/);
+  }
 });
 
 test('full rulings from split instructions require the matching final outcome', async () => {

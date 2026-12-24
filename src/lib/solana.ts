@@ -1,5 +1,6 @@
 import {
   clusterApiUrl,
+  ComputeBudgetProgram,
   type Connection,
   Keypair,
   LAMPORTS_PER_SOL,
@@ -76,6 +77,20 @@ export function isSmartContractConfigured(): boolean {
 
 export function getTreasuryAddress(): string {
   return process.env.NEXT_PUBLIC_SOLANA_TREASURY || '';
+}
+
+/**
+ * Wallets may add these before signing: a network fee, and Phantom's Lighthouse checks
+ * (https://docs.phantom.com/developer-powertools/lighthouse). Neither can call the escrow
+ * or pay anyone, so signing and payment proofs ignore them. Never add a program that could.
+ */
+const WALLET_PROGRAMS = [
+  ComputeBudgetProgram.programId.toBase58(),
+  'L2TExMFKdjpN9kozasaurPirfHy9P8sbXoAN1qA3S95',
+];
+
+export function isWalletAddition(program: string): boolean {
+  return WALLET_PROGRAMS.includes(program);
 }
 
 /** Read the finalized Anchor PlatformConfig. Reject missing, legacy or unrelated accounts. */

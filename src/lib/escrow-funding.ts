@@ -2,6 +2,7 @@ import type { WalletContextState } from '@solana/wallet-adapter-react';
 import { type Connection, PublicKey, Transaction, type TransactionInstruction } from '@solana/web3.js';
 import bs58 from 'bs58';
 import type { PostJobInput } from '@/lib/market';
+import { isWalletAddition } from '@/lib/solana';
 
 type FundingDraft = PostJobInput & { job_id: string; poster_wallet: string };
 export type PendingFunding = {
@@ -29,6 +30,13 @@ export function readPendingFunding(storage: Storage, key: string, legacy?: Stora
     legacy?.removeItem(key);
   }
   return pending;
+}
+
+// Everything a wallet must return unchanged. It may only add a network fee or safety checks.
+function fundingTerms(tx: Transaction) {
+  return JSON.stringify([tx.feePayer, tx.recentBlockhash, tx.instructions
+    .filter(ix => !isWalletAddition(ix.programId.toBase58()))
+    .map(ix => [ix.programId, ix.keys.map(key => key.pubkey), bs58.encode(ix.data)])]);
 }
 
 // A stale tab must never erase a newer transfer.
@@ -60,10 +68,10 @@ export async function fundOnce(opts: {
     if (!key || storage.getItem(key)) throw new Error(busy);
     const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash('confirmed');
     const tx = new Transaction({ feePayer: new PublicKey(post.poster_wallet), blockhash, lastValidBlockHeight }).add(instruction);
-    const message = tx.serializeMessage();
+    const terms = fundingTerms(tx);
     // Signing alone cannot fund the PDA. Keep the signed bytes in memory only.
     const signed = await signTransaction(tx);
-    if (!signed.signature || !signed.serializeMessage().equals(message)) throw new Error('Unexpected wallet response.');
+    if (!signed.signature || fundingTerms(signed) !== terms) throw new Error('Unexpected wallet response.');
     const bytes = signed.serialize(); // requires and verifies all signatures
     const signature = bs58.encode(signed.signature);
     const pending = { key, post: { ...post, escrow_tx: signature }, lastValidBlockHeight };

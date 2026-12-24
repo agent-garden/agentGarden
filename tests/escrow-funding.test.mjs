@@ -1,11 +1,21 @@
 // Synthetic wallet responses and RPC results only. No signing or network calls.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { PublicKey, TransactionInstruction } from '@solana/web3.js';
-import bs58 from 'bs58';
+import { registerHooks } from 'node:module';
 import {
+  ComputeBudgetProgram, Keypair, PublicKey, SystemProgram, Transaction, TransactionInstruction,
+} from '@solana/web3.js';
+import bs58 from 'bs58';
+
+const src = new URL('../src/', import.meta.url);
+registerHooks({
+  resolve: (name, context, next) => name.startsWith('@/')
+    ? { shortCircuit: true, url: new URL(name.slice(2) + '.ts', src).href }
+    : next(name, context),
+});
+const {
   clearFunding, fundOnce, fundingKey, fundingStatus, readPendingFunding,
-} from '../src/lib/escrow-funding.ts';
+} = await import('../src/lib/escrow-funding.ts');
 
 const key = fundingKey('localnet', 'program-one', 'user-one');
 const poster = PublicKey.unique();
@@ -30,7 +40,8 @@ function fixture() {
     instruction: new TransactionInstruction({ keys: [], programId: PublicKey.unique() }),
     signTransaction: async tx => {
       events.push('wallet');
-      return { signature, serializeMessage: () => tx.serializeMessage(), serialize: () => new Uint8Array([123, 45, 67]) };
+      const { feePayer, recentBlockhash, instructions } = tx;
+      return { signature, feePayer, recentBlockhash, instructions, serialize: () => new Uint8Array([123, 45, 67]) };
     },
     onSaved: () => events.push('saved'),
     connection: {
@@ -81,11 +92,63 @@ test('storage failure, wallet cancellation or a changed message prevents broadca
     const { opts, storage, events } = fixture();
     if (reason === 'storage') storage.setItem = () => { throw new Error('storage'); };
     if (reason === 'cancel') opts.signTransaction = async () => { throw new Error('cancel'); };
-    if (reason === 'changed') opts.signTransaction = async () => ({ signature, serializeMessage: () => Buffer.alloc(0) });
+    if (reason === 'changed') opts.signTransaction = async () => ({ signature, instructions: [] });
     await assert.rejects(fundOnce(opts), /storage|cancel|Unexpected wallet/);
     assert.equal(events.includes('broadcast'), false);
     assert.equal(readPendingFunding(storage, key), null);
   }
+});
+
+test('a wallet may add a network fee and safety checks, but nothing else may change', async () => {
+  const wallet = Keypair.generate();
+  const program = PublicKey.unique();
+  // Wallet Standard hands the wallet bytes and rebuilds whatever comes back.
+  const attempt = async edit => {
+    const { opts, storage, events, rpc } = fixture();
+    let sent;
+    rpc.sendRawTransaction = async bytes => {
+      sent = Transaction.from(bytes);
+      return bs58.encode(sent.signature);
+    };
+    const saved = await fundOnce({
+      ...opts, post: { ...post, poster_wallet: wallet.publicKey.toBase58() },
+      instruction: new TransactionInstruction({
+        programId: program, data: Buffer.from([1, 2, 3]),
+        keys: [{ pubkey: pda, isSigner: false, isWritable: true }, { pubkey: wallet.publicKey, isSigner: true, isWritable: true }],
+      }),
+      signTransaction: async tx => {
+        const copy = Transaction.from(tx.serialize({ requireAllSignatures: false, verifySignatures: false }));
+        edit(copy);
+        copy.sign(wallet);
+        return Transaction.from(copy.serialize());
+      },
+    }).catch(error => {
+      assert.equal(readPendingFunding(storage, key), null);
+      assert.deepEqual(events, []);
+      assert.equal(sent, undefined);
+      throw error;
+    });
+    return { saved, sent };
+  };
+  const extra = programId => new TransactionInstruction({ programId, keys: [{ pubkey: pda, isSigner: false, isWritable: false }], data: Buffer.from([7]) });
+  const { saved, sent } = await attempt(tx => tx.instructions = [
+    ComputeBudgetProgram.setComputeUnitLimit({ units: 60_000 }),
+    ComputeBudgetProgram.setComputeUnitPrice({ microLamports: 50_000 }),
+    ...tx.instructions, extra(new PublicKey('L2TExMFKdjpN9kozasaurPirfHy9P8sbXoAN1qA3S95')),
+  ]);
+  assert.equal(sent.instructions.length, 4);
+  assert.equal(saved.post.escrow_tx, bs58.encode(sent.signature));
+
+  for (const edit of [
+    tx => tx.add(SystemProgram.transfer({ fromPubkey: wallet.publicKey, toPubkey: PublicKey.unique(), lamports: 1 })),
+    tx => tx.add(extra(PublicKey.unique())),
+    tx => tx.add(tx.instructions[0]),
+    tx => { tx.instructions = []; },
+    tx => { tx.instructions[0].data = Buffer.from([1, 2, 4]); },
+    tx => { tx.instructions[0].programId = PublicKey.unique(); },
+    tx => { tx.instructions[0].keys[0].pubkey = PublicKey.unique(); },
+    tx => { tx.recentBlockhash = PublicKey.unique().toBase58(); },
+  ]) await assert.rejects(attempt(edit), /Unexpected wallet/);
 });
 
 test('only finalized failure or finalized expiry without transaction or PDA releases a pending job', async () => {
