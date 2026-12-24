@@ -16,7 +16,7 @@ const outputText = compile('app-check.ts');
 const verificationText = compile('verification.ts');
 const enterprise = { ready: callback => callback(), render() {}, execute() {} };
 
-function fixture({ origin = 'https://agentgarden.org', key = ' fixture ', fail = false, preflight } = {}) {
+function fixture({ origin = 'https://agentgarden.org', key = ' fixture ', fail = false, preflight, firestorePreflight } = {}) {
   const scripts = [], calls = [], warnings = [], imports = [], timers = new Map();
   const window = origin ? Object.assign(new EventTarget(), { location: { origin } }) : undefined;
   const document = Object.assign(new EventTarget(), {
@@ -26,7 +26,11 @@ function fixture({ origin = 'https://agentgarden.org', key = ' fixture ', fail =
   });
   const providers = [];
   const registrations = new Map();
-  const env = { NEXT_PUBLIC_FIREBASE_APP_CHECK_SITE_KEY: key, NEXT_PUBLIC_APP_CHECK_AUTH_PREFLIGHT: preflight };
+  const env = {
+    NEXT_PUBLIC_FIREBASE_APP_CHECK_SITE_KEY: key,
+    NEXT_PUBLIC_APP_CHECK_AUTH_PREFLIGHT: preflight,
+    NEXT_PUBLIC_APP_CHECK_FIRESTORE_PREFLIGHT: firestorePreflight,
+  };
   let now = 1;
   const exports = {};
   const globals = {
@@ -371,7 +375,7 @@ test('opt-in Auth preflight waits through blocked scripts and failed token excha
 test('App Check rejection detection excludes credential and ordinary permission errors', () => {
   const { isAppCheckRejection, actionFailureHint, verificationFor } = fixture().verification;
   for (const code of ['auth/invalid-app-credential', 'auth/missing-app-credential',
-    'auth/invalid-app-check-token', 'appCheck/fetch-status-error']) {
+    'auth/invalid-app-check-token', 'auth/firebase-app-check-token-is-invalid.', 'appCheck/fetch-status-error']) {
     assert.equal(isAppCheckRejection({ code }), true, code);
   }
   assert.equal(isAppCheckRejection({ code: 'auth/internal-error', message: 'INVALID_APP_CHECK_TOKEN' }), true);
@@ -654,4 +658,85 @@ test('an ordinary denial without monitoring never schedules recovery', () => {
   assert.deepEqual(f.network, []);
   assert.equal(f.scripts.length, 0);
   stop();
+});
+
+test('Firestore preflight waits through a failed exchange and drops cancelled listeners', async () => {
+  const f = authFixture({ firestorePreflight: 'true' });
+  const db = { app: f.app }, opened = [], closed = [];
+  const watch = label => f.appCheck.subscribeToRead(db, () => {
+    opened.push(label);
+    return () => closed.push(label);
+  }, () => assert.fail('no read should be rejected'));
+  const stopAuth = f.listen(() => {});
+  const cancel = watch('stale');
+  const stop = watch('active');
+  f.scripts[0].onerror();
+  await f.start(f.app);
+  assert.deepEqual(f.starts, [false], 'Auth is still monitoring independently');
+  assert.deepEqual(opened, []);
+  let waiting;
+  const observe = f.verification.listenToVerification(f.app, state => { waiting = state.waiting; });
+  assert.equal(waiting, true);
+  f.verification.verificationFor(f.app).retry();
+  f.window.grecaptcha = { enterprise };
+  f.scripts[1].onload();
+  await flush();
+  f.tokenEvent(f.app, new Error('exchange failed'));
+  assert.deepEqual(opened, []);
+  cancel();
+  f.tokenEvent(f.app);
+  f.tokenEvent(f.app);
+  assert.equal(waiting, false);
+  assert.deepEqual(opened, ['active']);
+  assert.deepEqual(f.network, []);
+  stop();
+  stop();
+  assert.deepEqual(closed, ['active']);
+  observe();
+  stopAuth();
+});
+
+test('Auth preflight alone leaves Firestore monitoring and both gates skip unconfigured origins', async () => {
+  for (const local of [false, true]) {
+    const f = authFixture(local
+      ? { origin: 'http://localhost:9002', preflight: 'true', firestorePreflight: 'true' }
+      : { preflight: 'true' });
+    const stopAuth = f.listen(() => {});
+    let reads = 0;
+    const stop = f.appCheck.subscribeToRead({ app: f.app }, () => {
+      reads++;
+      return () => {};
+    }, () => assert.fail('unexpected denial'));
+    if (!local) {
+      f.scripts[0].onerror();
+      await f.start(f.app);
+    }
+    assert.equal(reads, 1);
+    assert.deepEqual(f.starts, local ? [false] : []);
+    stopAuth();
+    stop();
+  }
+});
+
+test('a cached token starts both preflights exactly once and rules denials remain terminal', async () => {
+  const f = authFixture({ preflight: 'true', firestorePreflight: 'true' });
+  f.window.grecaptcha = { enterprise };
+  await f.start(f.app);
+  f.tokenEvent(f.app);
+  const failures = [], errors = [];
+  const stopAuth = f.listen(() => {});
+  const stop = f.appCheck.subscribeToRead({ app: f.app }, fail => {
+    failures.push(fail);
+    return () => {};
+  }, (error, recovering) => errors.push([error.code, recovering]));
+  await flush();
+  failures[0]({ code: 'permission-denied' });
+  f.tokenEvent(f.app);
+  await flush();
+  assert.deepEqual(f.starts, [true]);
+  assert.equal(failures.length, 1);
+  assert.deepEqual(errors, [['permission-denied', false]]);
+  assert.deepEqual(f.network, []);
+  stop();
+  stopAuth();
 });
