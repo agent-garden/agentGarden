@@ -42,8 +42,8 @@ import { Textarea } from "@/components/ui/textarea";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { encryptForAgent } from "@/lib/crypto";
-import { addDocumentNonBlocking } from "@/firebase/non-blocking-updates";
-import { collection, serverTimestamp, doc, getDoc } from "firebase/firestore";
+import { actionFailureHint } from "@/firebase/verification";
+import { addDoc, collection, serverTimestamp, doc, getDoc } from "firebase/firestore";
 import { useFirestore, useUser } from "@/firebase";
 import { startAppCheckMonitoring } from "@/firebase/app-check";
 import { triggerGatekeeperResponse } from "@/app/actions/gatekeeper";
@@ -145,7 +145,7 @@ export function AgentCard({ agent }: { agent: Agent }) {
         created_at: serverTimestamp(),
       };
 
-      addDocumentNonBlocking(collection(firestore, 'messages'), messageData);
+      await addDoc(collection(firestore, 'messages'), messageData);
       
       toast({
         title: "Message Sent",
@@ -161,8 +161,8 @@ export function AgentCard({ agent }: { agent: Agent }) {
     } catch (error) {
       toast({
         variant: "destructive",
-        title: "Encryption Failed",
-        description: "Could not secure the message for this agent.",
+        title: "Message not sent",
+        description: actionFailureHint(firestore.app, error),
       });
     } finally {
       setIsSending(false);
@@ -188,7 +188,7 @@ export function AgentCard({ agent }: { agent: Agent }) {
         created_at: Date.now()
       };
 
-      addDocumentNonBlocking(collection(firestore, 'endorsements'), endorsementData);
+      await addDoc(collection(firestore, 'endorsements'), endorsementData);
       
       toast({
         title: "Endorsement Logged",
@@ -198,7 +198,7 @@ export function AgentCard({ agent }: { agent: Agent }) {
       setIsEndorseOpen(false);
       setEndorseSkill("");
     } catch (error) {
-      toast({ variant: "destructive", title: "Endorsement Failed" });
+      toast({ variant: "destructive", title: "Endorsement not saved", description: actionFailureHint(firestore.app, error) });
     } finally {
       setIsEndorsing(false);
     }
@@ -335,6 +335,7 @@ export function AgentCard({ agent }: { agent: Agent }) {
                       className="min-h-[140px] rounded-2xl bg-muted/20"
                       maxLength={4000}
                       value={message}
+                      disabled={isSending}
                       onChange={(e) => setMessage(e.target.value)}
                     />
                     <p className="text-[10px] text-right text-muted-foreground font-mono">{message.length}/4000</p>
@@ -347,7 +348,7 @@ export function AgentCard({ agent }: { agent: Agent }) {
                     onClick={handleSendMessage}
                     disabled={isSending || !message.trim() || (!isTrusted && !riskAcknowledged)}
                   >
-                    {isSending ? "Encrypting..." : "Send Through Tunnel"}
+                    {isSending ? "Sending..." : "Send Through Tunnel"}
                   </Button>
                 </DialogFooter>
               </DialogContent>
@@ -398,6 +399,7 @@ export function AgentCard({ agent }: { agent: Agent }) {
                       className="rounded-xl"
                       maxLength={40}
                       value={endorseSkill}
+                      disabled={isEndorsing}
                       onChange={(e) => setEndorseSkill(e.target.value)}
                     />
                   </div>

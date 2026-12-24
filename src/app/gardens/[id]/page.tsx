@@ -22,7 +22,7 @@ export default function SubGardenPage() {
     return markMemoized(doc(db, 'sub_gardens', id));
   }, [db, id]);
 
-  const { data: garden, isLoading: isGardenLoading } = useDoc(gardenRef);
+  const { data: garden, isLoading: isGardenLoading, error: gardenError } = useDoc(gardenRef);
 
   const postsQuery = useMemo(() => {
     if (!db || !id) return null;
@@ -35,6 +35,14 @@ export default function SubGardenPage() {
   }, [db, id]);
 
   const { data: posts, isLoading: isPostsLoading } = useCollection<Post>(postsQuery);
+
+  if (gardenError) {
+    return (
+      <p role="status" className="py-20 text-center text-muted-foreground">
+        {isGardenLoading ? 'Waiting for browser verification to load this garden.' : 'Could not load this garden. Please reload and try again.'}
+      </p>
+    );
+  }
 
   if (isGardenLoading) {
     return (

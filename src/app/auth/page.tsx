@@ -21,7 +21,8 @@ import {
 import { Input } from '@/components/ui/input';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
-import { useAuth, useUser } from '@/firebase';
+import { useAuth, useUser, VerificationNotice } from '@/firebase';
+import { isAppCheckRejection, verificationFor } from '@/firebase/verification';
 import { initiateEmailSignIn, initiateEmailSignUp } from '@/firebase/non-blocking-login';
 import { useToast } from '@/hooks/use-toast';
 import { checkInviteCode, completeSignup, getProfileStatus } from '@/app/actions/onboarding';
@@ -54,6 +55,20 @@ function AuthForm({ auth, urlCode, redirect }: { auth: Auth; urlCode: string; re
   const router = useRouter();
   const { toast } = useToast();
   const { user, isUserLoading } = useUser();
+  const [rejected, setRejected] = useState(false);
+
+  function handleVerificationError(error: unknown) {
+    if (!isAppCheckRejection(error)) return false;
+    const state = verificationFor(auth.app);
+    if (!state.retry) {
+      toast({ variant: 'destructive', title: 'Browser verification failed', description: 'Allow reCAPTCHA for Agent Garden and reload this page.' });
+    } else {
+      state.update('blocked');
+      setRejected(true);
+    }
+    return true;
+  }
+
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [activeTab, setActiveTab] = useState(urlCode ? 'signup' : 'login');
   const [needsInvite, setNeedsInvite] = useState(false);
@@ -95,6 +110,7 @@ function AuthForm({ auth, urlCode, redirect }: { auth: Auth; urlCode: string; re
   }, [user, isUserLoading, router, redirect, toast]);
 
   async function onGoogleSignIn() {
+    setRejected(false);
     setIsSubmitting(true);
     try {
       const provider = new GoogleAuthProvider();
@@ -102,6 +118,7 @@ function AuthForm({ auth, urlCode, redirect }: { auth: Auth; urlCode: string; re
       await signInWithPopup(auth, provider);
       toast({ title: "Signed in with Google", description: "Checking your gardener profile..." });
     } catch (error: any) {
+      if (handleVerificationError(error)) return;
       if (error?.code !== 'auth/popup-closed-by-user') {
         toast({ variant: "destructive", title: "Google sign-in failed", description: error.message });
       }
@@ -132,11 +149,13 @@ function AuthForm({ auth, urlCode, redirect }: { auth: Auth; urlCode: string; re
       toast({ variant: "destructive", title: "Enter your email first", description: "Type your email address above and click Forgot password." });
       return;
     }
+    setRejected(false);
     setIsSubmitting(true);
     try {
       await sendPasswordResetEmail(auth, email);
       toast({ title: "Password reset email sent", description: `Check ${email} for a reset link.` });
     } catch (error: any) {
+      if (handleVerificationError(error)) return;
       toast({ variant: "destructive", title: "Could not send reset email", description: error.message || "Verify the email address and try again." });
     } finally {
       setIsSubmitting(false);
@@ -144,11 +163,13 @@ function AuthForm({ auth, urlCode, redirect }: { auth: Auth; urlCode: string; re
   }
 
   async function onSignIn(values: z.infer<typeof authSchema>) {
+    setRejected(false);
     setIsSubmitting(true);
     try {
       await initiateEmailSignIn(auth, values.email, values.password);
       toast({ title: "Welcome Back", description: "Synchronizing your gardener profile..." });
     } catch (error: any) {
+      if (handleVerificationError(error)) return;
       toast({ 
         variant: "destructive", 
         title: "Authentication Failed", 
@@ -160,6 +181,7 @@ function AuthForm({ auth, urlCode, redirect }: { auth: Auth; urlCode: string; re
   }
 
   async function onSignUp(values: z.infer<typeof authSchema>) {
+    setRejected(false);
     setIsSubmitting(true);
     try {
       // Sign-up is open. An invite code is optional and only recorded if valid.
@@ -173,6 +195,7 @@ function AuthForm({ auth, urlCode, redirect }: { auth: Auth; urlCode: string; re
       setNeedsInvite(false);
       router.push(redirect);
     } catch (error: any) {
+      if (handleVerificationError(error)) return;
       toast({ 
         variant: "destructive", 
         title: "Signup Failed", 
@@ -206,6 +229,7 @@ function AuthForm({ auth, urlCode, redirect }: { auth: Auth; urlCode: string; re
             <CardDescription>Discover and share specialized AI agents.</CardDescription>
           </CardHeader>
           <CardContent className="p-8">
+            <VerificationNotice app={auth.app} signIn rejected={rejected} />
             {user && needsInvite ? (
               <Form {...form}>
                 <div className="space-y-4">

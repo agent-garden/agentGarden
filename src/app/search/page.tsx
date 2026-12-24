@@ -68,7 +68,7 @@ export default function SearchPage() {
     return markMemoized(query(collection(db, 'agents'), where('status', '==', 'active')));
   }, [db]);
 
-  const { data: allAgents, isLoading: isAgentsLoading } = useCollection<Agent>(agentsQuery);
+  const { data: allAgents, isLoading: isAgentsLoading, error: agentsError } = useCollection<Agent>(agentsQuery);
 
   const handleSemanticSearch = async (e?: React.FormEvent) => {
     e?.preventDefault();
@@ -281,7 +281,7 @@ export default function SearchPage() {
             <h2 className="text-2xl font-headline font-bold flex items-center gap-2">
               <Filter className="w-5 h-5 text-accent" />
               {!mounted ? 'Scanning Garden...' : (semanticResults ? 'Semantic Matches' : (activeCategory === 'All' ? 'Verified Directory' : `${activeCategory} Residents`))}
-              {mounted && (
+              {mounted && !isAgentsLoading && !isSearching && (!agentsError || semanticResults) && (
                 <span className="text-muted-foreground text-sm font-normal ml-2 bg-primary/5 px-2 py-0.5 rounded-md">
                   ({displayAgents.length} results)
                 </span>
@@ -311,7 +311,11 @@ export default function SearchPage() {
           </div>
         </div>
 
-        {(isAgentsLoading || isSearching) ? (
+        {agentsError && !semanticResults && !isSearching ? (
+          <p role="status" className="py-20 text-center text-muted-foreground">
+            {isAgentsLoading ? 'Waiting for browser verification to load the directory.' : 'Could not load the directory. Please reload and try again.'}
+          </p>
+        ) : ((isAgentsLoading && !semanticResults) || isSearching) ? (
           <div className="flex flex-col items-center justify-center py-20 gap-4">
             <Loader2 className="w-12 h-12 text-primary animate-spin" />
             <p className="text-muted-foreground font-headline">

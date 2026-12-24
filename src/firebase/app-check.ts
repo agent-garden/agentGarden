@@ -1,7 +1,10 @@
 import type { FirebaseApp } from 'firebase/app';
 import type { AppCheckToken, ReCaptchaEnterpriseProvider } from 'firebase/app-check';
+import { disableNetwork, enableNetwork, type Firestore, type FirestoreError } from 'firebase/firestore';
+import { isAppCheckRejection, verificationFor } from './verification';
 
 const startup = new WeakMap<FirebaseApp, Promise<void>>();
+const registered = new WeakSet<FirebaseApp>();
 const startupTimeoutMs = 5_000;
 const retryIntervalMs = 30_000;
 const tokenTimeoutMs = 10_000;
@@ -85,6 +88,7 @@ function monitoringProvider(Enterprise: typeof ReCaptchaEnterpriseProvider, site
 }
 
 function monitor(app: FirebaseApp, siteKey: string, release: () => void) {
+  const state = verificationFor(app);
   let current: Promise<void> | undefined;
   let retryAfter = 0;
   let scheduled: ReturnType<typeof setTimeout> | undefined;
@@ -98,16 +102,19 @@ function monitor(app: FirebaseApp, siteKey: string, release: () => void) {
   }
 
   function retry() {
-    if (document.hidden) return;
+    if (document.hidden || scheduled || state.status === 'checking') return;
     const remaining = retryAfter - Date.now();
     if (remaining > 0) {
       // Remember a reconnect during cooldown without polling blocked clients.
-      scheduled ??= setTimeout(() => {
+      state.update('checking');
+      scheduled = setTimeout(() => {
         scheduled = undefined;
+        state.update('blocked');
         retry();
       }, remaining);
       return;
     }
+    state.update('checking');
     stopRecovery();
     retryAfter = Date.now() + retryIntervalMs;
     if (ready === current) ready = undefined;
@@ -115,6 +122,8 @@ function monitor(app: FirebaseApp, siteKey: string, release: () => void) {
   }
 
   function allowRecovery() {
+    state.retry = retry;
+    state.update('blocked');
     release();
     window.addEventListener('online', retry);
     window.addEventListener('focus', retry);
@@ -128,11 +137,32 @@ function monitor(app: FirebaseApp, siteKey: string, release: () => void) {
     try {
       const [sdk] = await Promise.all([import('firebase/app-check'), loading]);
       if (current !== loading) return;
-      sdk.initializeAppCheck(app, {
+      const check = sdk.initializeAppCheck(app, {
         provider: monitoringProvider(sdk.ReCaptchaEnterpriseProvider, siteKey),
         isTokenAutoRefreshEnabled: true,
       });
+      registered.add(app);
       stopRecovery();
+      let refreshing = false;
+      // External listeners receive an error instead of the SDK's dummy token.
+      // A failed forced refresh can also emit the old cached token. In that
+      // case defer to the public getToken result before resuming any reads.
+      sdk.onTokenChanged(check, () => {
+        if (!refreshing) state.update('ready');
+      }, () => state.update('blocked'));
+      state.retry = async () => {
+        if (refreshing || state.status === 'ready') return;
+        refreshing = true;
+        state.update('checking');
+        try {
+          await sdk.getToken(check, true);
+          state.update('ready');
+        } catch {
+          state.update('blocked');
+        } finally {
+          refreshing = false;
+        }
+      };
       release();
     } catch {
       if (current !== loading) return;
@@ -156,8 +186,8 @@ export function startAppCheckMonitoring(app: FirebaseApp) {
   const existing = startup.get(app);
   if (existing) return existing;
 
-  // Release monitoring-mode reads once. A later retry only registers App Check
-  // for future requests and never replays a sign-in, subscription or write.
+  // Release monitoring-mode callers once. Only terminal read errors opt in
+  // to a new subscription. Never replay a sign-in or a write.
   const pending = new Promise<void>(resolve => monitor(app, siteKey, resolve));
   startup.set(app, pending);
   return pending;
@@ -177,4 +207,64 @@ export function subscribeAfterAppCheck(app: FirebaseApp, subscribe: () => () => 
     unsubscribe?.();
     unsubscribe = undefined;
   };
+}
+
+// Firebase 11 can keep a stream opened before App Check registration on
+// its original credentials. Share one network restart per affected database,
+// only after a terminal denial and token recovery. Other reads stay attached.
+const reconnects = new WeakMap<Firestore, Promise<void>>();
+
+function reconnectOnce(db: Firestore) {
+  let pending = reconnects.get(db);
+  if (!pending) {
+    pending = disableNetwork(db).finally(() => enableNetwork(db));
+    reconnects.set(db, pending);
+  }
+  return pending;
+}
+
+// Firestore permanently detaches a rejected listener. Only reopen an affected
+// read once, after a successful token event. Never retry ordinary rules errors
+// on a healthy client, or reconnect a view that has already unmounted.
+export function subscribeToRead(
+  db: Firestore,
+  open: (fail: (error: FirestoreError) => void) => () => void,
+  onError: (error: FirestoreError, recovering: boolean) => void,
+) {
+  const app = db.app;
+  return subscribeAfterAppCheck(app, () => {
+    const state = verificationFor(app);
+    const startedEarly = !registered.has(app);
+    const startedBlocked = startedEarly || state.status === 'blocked';
+    let active = true;
+    let cancel: (() => void) | undefined;
+    let stop = open(error => {
+      if (!active) return;
+      const explicit = isAppCheckRejection(error);
+      const denied = error.code === 'permission-denied' || error.code === 'unauthenticated';
+      const verificationFailed = startedBlocked || state.status === 'blocked';
+      if (!startup.has(app) || (!explicit && !(denied && verificationFailed))) {
+        onError(error, false);
+        return;
+      }
+      if (explicit && !startedBlocked) state.update('blocked');
+      onError(error, true);
+      cancel = state.whenReady(() => {
+        // Firebase notifies observers synchronously. Let Firestore enqueue
+        // its credential change before adding a target to the listen stream.
+        void Promise.resolve().then(async () => {
+          if (!active) return;
+          if (startedEarly) await reconnectOnce(db);
+          if (!active) return;
+          stop();
+          stop = open(failure => { if (active) onError(failure, false); });
+        }).catch(() => { if (active) onError(error, false); });
+      });
+    });
+    return () => {
+      active = false;
+      cancel?.();
+      stop();
+    };
+  });
 }

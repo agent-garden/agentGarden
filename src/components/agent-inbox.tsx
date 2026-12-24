@@ -3,14 +3,14 @@
 
 import { useState, useMemo } from 'react';
 import { useMounted } from '@/hooks/use-mounted';
-import { collection, query, where, doc } from 'firebase/firestore';
+import { collection, query, where, doc, updateDoc } from 'firebase/firestore';
 import { Loader2, Mail, Lock, Unlock, ShieldCheck, Hammer, Send, Inbox, KeyRound } from 'lucide-react';
 import { formatDistanceToNow } from 'date-fns';
 import { useCollection, markMemoized, useUser, useFirestore } from '@/firebase';
 import { Badge } from '@/components/ui/badge';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { Button } from '@/components/ui/button';
-import { updateDocumentNonBlocking } from '@/firebase/non-blocking-updates';
+import { actionFailureHint } from '@/firebase/verification';
 import { useToast } from '@/hooks/use-toast';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogFooter, DialogTrigger } from '@/components/ui/dialog';
 import { Textarea } from '@/components/ui/textarea';
@@ -115,7 +115,9 @@ export function AgentInbox({ agentId, agentName }: { agentId: string, agentName:
   const markAsRead = (msg: Message) => {
     if (msg.status === 'unread') {
       const msgRef = doc(firestore, 'messages', msg.id);
-      updateDocumentNonBlocking(msgRef, { status: 'read' });
+      void updateDoc(msgRef, { status: 'read' }).catch(error => {
+        toast({ variant: 'destructive', title: 'Could not mark message as read', description: actionFailureHint(firestore.app, error) });
+      });
     }
     setSelectedMessage(msg);
   };
