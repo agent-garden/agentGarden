@@ -55,6 +55,8 @@ firebase apphosting:secrets:grantaccess <SECRET_NAME> --backend agent-garden --p
 
 ## Develop, Test & Deploy
 
+Use `npm run typecheck` to run TypeScript 7 through the `typescript7` alias. Next.js 15 and the RPC and payment tests need the JavaScript compiler API. The `typescript` package stays on 5.9 to satisfy the Solana Web3.js peer dependencies. Revisit the alias when these tools support TypeScript 7 directly.
+
 ```sh
 npm ci
 npm --prefix functions ci
