@@ -6,13 +6,17 @@ import ts from 'typescript';
 import { ReCaptchaEnterpriseProvider } from 'firebase/app-check';
 
 // Run the client module with a fake DOM and SDK. No keys or network required.
-const source = readFileSync(new URL('../src/firebase/app-check.ts', import.meta.url), 'utf8');
-const { outputText } = ts.transpileModule(source, {
-  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
-});
+function compile(file) {
+  const source = readFileSync(new URL('../src/firebase/' + file, import.meta.url), 'utf8');
+  return ts.transpileModule(source, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+}
+const outputText = compile('app-check.ts');
+const verificationText = compile('verification.ts');
 const enterprise = { ready: callback => callback(), render() {}, execute() {} };
 
-function fixture({ origin = 'https://agentgarden.org', key = ' fixture ', fail = false } = {}) {
+function fixture({ origin = 'https://agentgarden.org', key = ' fixture ', fail = false, preflight } = {}) {
   const scripts = [], calls = [], warnings = [], imports = [], timers = new Map();
   const window = origin ? Object.assign(new EventTarget(), { location: { origin } }) : undefined;
   const document = Object.assign(new EventTarget(), {
@@ -21,15 +25,28 @@ function fixture({ origin = 'https://agentgarden.org', key = ' fixture ', fail =
     head: { appendChild: script => scripts.push(script) },
   });
   const providers = [];
+  const registrations = new Map();
+  const env = { NEXT_PUBLIC_FIREBASE_APP_CHECK_SITE_KEY: key, NEXT_PUBLIC_APP_CHECK_AUTH_PREFLIGHT: preflight };
   let now = 1;
   const exports = {};
-  runInNewContext(outputText, {
-    exports, window, document, Date: { now: () => now },
+  const globals = {
+    window, document, Date: { now: () => now },
     setTimeout(fn, ms) { timers.set(fn, ms); return fn; },
     clearTimeout(fn) { timers.delete(fn); },
-    process: { env: { NEXT_PUBLIC_FIREBASE_APP_CHECK_SITE_KEY: key } },
+    process: { env },
     console: { warn: (...args) => warnings.push(args) },
+  };
+  const network = [];
+  const verification = {};
+  runInNewContext(verificationText, { ...globals, exports: verification });
+  runInNewContext(outputText, {
+    ...globals, exports,
     require(name) {
+      if (name === './verification') return verification;
+      if (name === 'firebase/firestore') return {
+        async disableNetwork(db) { network.push(['disable', db]); },
+        async enableNetwork(db) { network.push(['enable', db]); },
+      };
       imports.push(name);
       return {
         ReCaptchaEnterpriseProvider: class {
@@ -40,11 +57,38 @@ function fixture({ origin = 'https://agentgarden.org', key = ' fixture ', fail =
           if (fail) throw new Error('private error detail');
           providers.push(options.provider);
           calls.push([app, options.provider.siteKey, options.isTokenAutoRefreshEnabled]);
+          const registration = { app, listeners: new Set(), waiters: [] };
+          registrations.set(app, registration);
+          return registration;
+        },
+        onTokenChanged(registration, next, error) {
+          const listener = typeof next === 'function' ? { next, error } : next;
+          registration.listeners.add(listener);
+          return () => registration.listeners.delete(listener);
+        },
+        async getToken(registration, forceRefresh) {
+          if (registration.token && !forceRefresh) return registration.token;
+          return new Promise((resolve, reject) => registration.waiters.push({ next: resolve, error: reject }));
         },
       };
     },
   });
   return { start: exports.startAppCheckMonitoring, subscribe: exports.subscribeAfterAppCheck,
+    appCheck: exports, verification, globals, network,
+    tokenEvent(app, error, cached = false) {
+      const registration = registrations.get(app);
+      // Firebase 11 can notify listeners with a cached token even as the
+      // public getToken(..., true) promise rejects on a failed refresh.
+      if (!cached) registration.token = error ? undefined : { token: 'test-token' };
+      for (const listener of registration.listeners) {
+        if (registration.token) listener.next(registration.token);
+        else listener.error?.(error);
+      }
+      for (const waiter of registration.waiters.splice(0)) {
+        if (error) waiter.error(error);
+        else waiter.next(registration.token);
+      }
+    },
     window, document, scripts, calls, warnings, imports, timers, providers,
     advance(ms) { now += ms; },
     expire() {
@@ -198,15 +242,12 @@ function authFixture(options) {
     },
   };
   function load(file) {
-    const text = readFileSync(new URL('../src/firebase/' + file, import.meta.url), 'utf8');
-    const { outputText } = ts.transpileModule(text, {
-      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
-    });
     const exports = {};
-    runInNewContext(outputText, {
-      exports,
+    runInNewContext(compile(file), {
+      ...f.globals, exports,
       require(name) {
-        if (name === './app-check') return { subscribeAfterAppCheck: f.subscribe };
+        if (name === './app-check') return f.appCheck;
+        if (name === './verification') return f.verification;
         if (name === 'firebase/auth') return sdk;
         if (name === 'firebase/app') return { getApps: () => [app], getApp: () => app };
         if (name === 'firebase/firestore') return { getFirestore: () => ({ app }) };
@@ -296,6 +337,154 @@ test('without monitoring, Auth initializes immediately and retains errors for th
 });
 
 const flush = () => new Promise(resolve => setImmediate(resolve));
+
+test('opt-in Auth preflight waits through blocked scripts and failed token exchange, then restores once', async () => {
+  const f = authFixture({ preflight: 'true' });
+  const sessions = [];
+  const cancel = f.listen(() => assert.fail('cancelled preflight'));
+  const stop = f.listen(session => sessions.push(session));
+  f.scripts[0].onerror();
+  await f.start(f.app);
+  assert.deepEqual(f.starts, []);
+  f.window.dispatchEvent(new Event('online'));
+  f.window.grecaptcha = { enterprise };
+  f.scripts[1].onload();
+  await flush();
+  f.tokenEvent(f.app, new Error('token exchange denied'));
+  await flush();
+  assert.deepEqual(f.starts, []);
+  cancel();
+  f.tokenEvent(f.app);
+  await flush();
+  assert.deepEqual(f.starts, [true]);
+  const user = {};
+  f.emit(user);
+  f.tokenEvent(f.app);
+  await flush();
+  assert.deepEqual(f.starts, [true]);
+  assert.equal(sessions.length, 1);
+  assert.equal(sessions[0].user, user);
+  stop();
+  assert.equal(f.stops(), 1);
+});
+
+test('App Check rejection detection excludes credential and ordinary permission errors', () => {
+  const { isAppCheckRejection, actionFailureHint, verificationFor } = fixture().verification;
+  for (const code of ['auth/invalid-app-credential', 'auth/missing-app-credential',
+    'auth/invalid-app-check-token', 'appCheck/fetch-status-error']) {
+    assert.equal(isAppCheckRejection({ code }), true, code);
+  }
+  assert.equal(isAppCheckRejection({ code: 'auth/internal-error', message: 'INVALID_APP_CHECK_TOKEN' }), true);
+  for (const code of ['auth/invalid-credential', 'auth/wrong-password', 'permission-denied', 'unauthenticated']) {
+    assert.equal(isAppCheckRejection({ code }), false, code);
+  }
+  const app = {}, denied = { code: 'permission-denied' };
+  verificationFor(app).update('blocked');
+  assert.match(actionFailureHint(app, denied), /reCAPTCHA/);
+  assert.doesNotMatch(actionFailureHint(app, { code: 'auth/wrong-password' }), /reCAPTCHA/);
+  verificationFor(app).update('ready');
+  assert.doesNotMatch(actionFailureHint(app, denied), /reCAPTCHA/);
+  assert.match(actionFailureHint(app, { ...denied, message: 'App Check token is invalid' }), /reCAPTCHA/);
+});
+
+async function readFixture({ blocked = true } = {}) {
+  const f = fixture();
+  const app = {}, failures = [], errors = [], stops = [];
+  f.window.grecaptcha = { enterprise };
+  await f.start(app);
+  f.tokenEvent(app, blocked ? new Error('exchange failed') : undefined);
+  const stop = f.appCheck.subscribeToRead({ app }, fail => {
+    const index = failures.push(fail) - 1;
+    return () => stops.push(index);
+  }, (error, recovering) => errors.push([error, recovering]));
+  await flush();
+  assert.equal(failures.length, 1);
+  return { ...f, app, failures, errors, stops, stop };
+}
+
+test('a denied Firestore read waits for a token, reopens once, then surfaces terminal errors', async () => {
+  for (const code of ['permission-denied', 'unauthenticated']) {
+    const f = await readFixture();
+    const denial = { code };
+    f.failures[0](denial);
+    assert.deepEqual(f.errors, [[denial, true]]);
+    f.tokenEvent(f.app, new Error('still blocked'));
+    await flush();
+    assert.equal(f.failures.length, 1);
+    f.tokenEvent(f.app);
+    await flush();
+    assert.equal(f.failures.length, 2);
+    assert.deepEqual(f.network, [], 'an already registered provider updates the existing stream');
+    assert.deepEqual(f.stops, [0]);
+    f.tokenEvent(f.app, new Error('blocked again'));
+    f.failures[1](denial);
+    f.tokenEvent(f.app);
+    await flush();
+    assert.deepEqual(f.errors, [[denial, true], [denial, false]]);
+    assert.equal(f.failures.length, 2);
+    f.stop();
+    assert.deepEqual(f.stops, [0, 1]);
+  }
+});
+
+test('unsubscribing cancels a pending read recovery', async () => {
+  const f = await readFixture();
+  let waiting;
+  const stopObserving = f.verification.listenToVerification(f.app, state => { waiting = state.waiting; });
+  f.failures[0]({ code: 'permission-denied' });
+  assert.equal(waiting, true);
+  f.stop();
+  assert.equal(waiting, false);
+  stopObserving();
+  f.tokenEvent(f.app);
+  await flush();
+  assert.equal(f.failures.length, 1);
+  assert.deepEqual(f.stops, [0]);
+});
+
+test('a token that arrives ahead of a blocked read rejection still permits exactly one retry', async () => {
+  const f = await readFixture();
+  f.tokenEvent(f.app);
+  const denial = { code: 'permission-denied' };
+  f.failures[0](denial);
+  await flush();
+  assert.deepEqual(f.errors, [[denial, true]]);
+  assert.equal(f.failures.length, 2);
+  f.tokenEvent(f.app);
+  await flush();
+  assert.equal(f.failures.length, 2);
+  f.stop();
+});
+
+test('a healthy rules denial stays terminal, as does an unrelated error while blocked', async () => {
+  for (const blocked of [false, true]) {
+    const f = await readFixture({ blocked });
+    const error = { code: blocked ? 'failed-precondition' : 'permission-denied' };
+    f.failures[0](error);
+    f.tokenEvent(f.app);
+    await flush();
+    assert.deepEqual(f.errors, [[error, false]]);
+    assert.equal(f.failures.length, 1);
+    f.stop();
+  }
+});
+
+test('explicit App Check denial ignores the cached token emitted during a failed forced refresh', async () => {
+  const f = await readFixture({ blocked: false });
+  const denial = { code: 'permission-denied', message: 'Invalid App Check token' };
+  f.failures[0](denial);
+  assert.deepEqual(f.errors, [[denial, true]]);
+  const state = f.verification.verificationFor(f.app);
+  const failed = state.retry();
+  f.tokenEvent(f.app, new Error('refresh failed'), true);
+  await failed;
+  assert.equal(f.failures.length, 1);
+  const retry = state.retry();
+  f.tokenEvent(f.app);
+  await retry;
+  assert.equal(f.failures.length, 2);
+  f.stop();
+});
 
 test('online, focus and visible-tab recovery each register once without replaying Auth or reads', async () => {
   for (const trigger of ['online', 'focus', 'visibilitychange']) {
@@ -425,4 +614,44 @@ test('a stuck token attempt times out, cools down and later returns only the SDK
   f.window.grecaptcha.enterprise.execute = async () => { throw new Error('SDK throttled'); };
   await assert.rejects(provider.getToken(), /SDK throttled/);
   assert.equal(f.timers.size, 0);
+});
+
+test('simultaneous reads denied before registration share one reconnect after token recovery', async () => {
+  const f = fixture();
+  const app = {}, db = { app }, failures = [], errors = [];
+  const watch = () => f.appCheck.subscribeToRead(db, fail => {
+    failures.push(fail);
+    return () => {};
+  }, (_error, recovering) => errors.push(recovering));
+  const stops = [watch(), watch(), watch()];
+  f.scripts[0].onerror();
+  await f.start(app);
+  failures.forEach(fail => fail({ code: 'permission-denied' }));
+  assert.deepEqual(errors, [true, true, true]);
+  f.verification.verificationFor(app).retry();
+  f.window.grecaptcha = { enterprise };
+  f.scripts[1].onload();
+  await flush();
+  assert.deepEqual(f.network, []);
+  f.tokenEvent(app);
+  stops[0](); // Unmount during the SDK's token notification.
+  await flush();
+  assert.deepEqual(f.network, [['disable', db], ['enable', db]]);
+  assert.equal(failures.length, 5);
+  stops.slice(1).forEach(stop => stop());
+});
+
+test('an ordinary denial without monitoring never schedules recovery', () => {
+  const f = fixture({ key: null });
+  const app = {};
+  let failure, recovering;
+  const stop = f.appCheck.subscribeToRead({ app }, fail => {
+    failure = fail;
+    return () => {};
+  }, (_error, retrying) => { recovering = retrying; });
+  failure({ code: 'permission-denied' });
+  assert.equal(recovering, false);
+  assert.deepEqual(f.network, []);
+  assert.equal(f.scripts.length, 0);
+  stop();
 });

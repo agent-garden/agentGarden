@@ -1,7 +1,7 @@
 
 'use client';
 
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { 
   CommandDialog, 
   CommandEmpty, 
@@ -28,7 +28,8 @@ import {
 import { useRouter } from 'next/navigation';
 import { performAgentVectorSearch } from '@/ai/flows/perform-agent-vector-search';
 import { searchKnowledgeGraph } from '@/ai/flows/search-knowledge-graph';
-import { initializeFirebase, useUser } from '@/firebase';
+import { actionFailureHint } from '@/firebase/verification';
+import { useFirestore, useUser } from '@/firebase';
 import { collection, query, where, getDocs, limit } from 'firebase/firestore';
 import { Badge } from '@/components/ui/badge';
 import { startAppCheckMonitoring } from '@/firebase/app-check';
@@ -36,6 +37,9 @@ import { Button } from '@/components/ui/button';
 
 export function CommandPalette() {
   const { user } = useUser();
+  const firestore = useFirestore();
+  const latestSearch = useRef(0);
+  const [searchError, setSearchError] = useState('');
   const [open, setOpen] = useState(false);
   const [query_text, setQueryText] = useState('');
   const [isLoading, setIsLoading] = useState(false);
@@ -60,8 +64,14 @@ export function CommandPalette() {
   }, []);
 
   const handleSearch = useCallback(async (val: string) => {
+    const request = ++latestSearch.current;
     setQueryText(val);
-    if (val.length < 3) return;
+    setSearchError('');
+    if (val.length < 3) {
+      setIsLoading(false);
+      setResults({ agents: [], gardens: [], memories: [] });
+      return;
+    }
 
     setIsLoading(true);
     const mode = val.startsWith('/') ? val.split(' ')[0] : '/m';
@@ -70,27 +80,31 @@ export function CommandPalette() {
     try {
       if (mode === '/a') {
         const agents = await performAgentVectorSearch({ query: cleanQuery });
+        if (request !== latestSearch.current) return;
         setResults(prev => ({ ...prev, agents: agents.slice(0, 5), memories: [], gardens: [] }));
       } else if (mode === '/g') {
-        const { firestore } = initializeFirebase();
         const gardensRef = collection(firestore, 'sub_gardens');
         const q = query(gardensRef, where('name', '>=', cleanQuery), limit(5));
         await startAppCheckMonitoring(firestore.app);
         const snap = await getDocs(q);
         const gardens = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+        if (request !== latestSearch.current) return;
         setResults(prev => ({ ...prev, gardens, agents: [], memories: [] }));
       } else {
         // Default to /m (Memories)
         const idToken = user ? await user.getIdToken().catch(() => undefined) : undefined;
         const memories = await searchKnowledgeGraph({ query: cleanQuery, idToken });
+        if (request !== latestSearch.current) return;
         setResults(prev => ({ ...prev, memories: memories.slice(0, 5), agents: [], gardens: [] }));
       }
     } catch (err) {
-      console.error("Command search failed:", err);
+      if (request !== latestSearch.current) return;
+      setResults({ agents: [], gardens: [], memories: [] });
+      setSearchError(mode === '/g' ? actionFailureHint(firestore.app, err) : 'Search failed. Please try again.');
     } finally {
-      setIsLoading(false);
+      if (request === latestSearch.current) setIsLoading(false);
     }
-  }, [user]);
+  }, [user, firestore]);
 
   return (
     <>
@@ -133,7 +147,7 @@ export function CommandPalette() {
                 </div>
               </div>
             ) : (
-              "Scanning registry... no matches found."
+              searchError || (isLoading ? "Searching…" : "No matches found.")
             )}
           </CommandEmpty>
 

@@ -2,7 +2,7 @@
 'use client';
 
 import { useFirebaseSnapshot } from '@/firebase/provider';
-import { subscribeAfterAppCheck } from '@/firebase/app-check';
+import { subscribeToRead } from '@/firebase/app-check';
 import {
   DocumentReference,
   onSnapshot,
@@ -10,8 +10,6 @@ import {
   FirestoreError,
   DocumentSnapshot,
 } from 'firebase/firestore';
-import { errorEmitter } from '@/firebase/error-emitter';
-import { FirestorePermissionError } from '@/firebase/errors';
 
 /** Utility type to add an 'id' field to a given type T. */
 type WithId<T> = T & { id: string };
@@ -27,18 +25,14 @@ export interface UseDocResult<T> {
 }
 
 function listenToDoc<T>(ref: DocumentReference, publish: (result: UseDocResult<T>) => void) {
-  return subscribeAfterAppCheck(ref.firestore.app, () => onSnapshot(
+  return subscribeToRead(ref.firestore, fail => onSnapshot(
     ref,
     (snapshot: DocumentSnapshot) => {
       const data = snapshot.exists() ? { ...(snapshot.data() as T), id: snapshot.id } : null;
       publish({ data, isLoading: false, error: null });
     },
-    () => {
-      const error = new FirestorePermissionError({ operation: 'get', path: ref.path });
-      publish({ data: null, isLoading: false, error });
-      errorEmitter.emit('permission-error', error);
-    }
-  ));
+    fail,
+  ), (error, recovering) => publish({ data: null, isLoading: recovering, error }));
 }
 
 /**

@@ -8,7 +8,7 @@ import { Input } from '@/components/ui/input';
 import { Badge } from '@/components/ui/badge';
 import { useUser, useAuth, useFirestore, markMemoized, useCollection } from '@/firebase';
 import { initiateSignOut } from '@/firebase/non-blocking-login';
-import { collection, query, limit, orderBy } from 'firebase/firestore';
+import { addDoc, collection, query, limit, orderBy } from 'firebase/firestore';
 import Link from 'next/link';
 import { AgentCard, type Agent } from '@/components/agent-card';
 import { PostCard, type Post } from '@/components/post-card';
@@ -16,7 +16,7 @@ import { performAgentVectorSearch } from '@/ai/flows/perform-agent-vector-search
 import { useToast } from '@/hooks/use-toast';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogFooter, DialogTrigger } from '@/components/ui/dialog';
 import { Textarea } from '@/components/ui/textarea';
-import { addDocumentNonBlocking } from '@/firebase/non-blocking-updates';
+import { actionFailureHint } from '@/firebase/verification';
 import { CreateGardenDialog } from '@/components/create-garden-dialog';
 import { GardenList } from '@/components/garden-list';
 import { LandingSections } from '@/components/landing-sections';
@@ -88,12 +88,12 @@ export default function Home() {
     };
 
     try {
-      addDocumentNonBlocking(collection(db, 'posts'), postData);
+      await addDoc(collection(db, 'posts'), postData);
       toast({ title: "Note Shared", description: "Your update is live with a 👤 [USER] badge." });
       setGardenerNote("");
       setIsGardenerNoteOpen(false);
     } catch (e) {
-      toast({ variant: "destructive", title: "Note Failed" });
+      toast({ variant: "destructive", title: "Note not shared", description: actionFailureHint(db.app, e) });
     } finally {
       setIsSubmittingNote(false);
     }
@@ -137,6 +137,7 @@ export default function Home() {
                     className="min-h-[120px] rounded-2xl"
                     maxLength={2000}
                     value={gardenerNote}
+                    disabled={isSubmittingNote}
                     onChange={(e) => setGardenerNote(e.target.value)}
                   />
                   <DialogFooter>

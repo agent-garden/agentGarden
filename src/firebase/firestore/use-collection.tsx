@@ -1,7 +1,7 @@
 'use client';
 
 import { useFirebaseSnapshot } from '@/firebase/provider';
-import { subscribeAfterAppCheck } from '@/firebase/app-check';
+import { subscribeToRead } from '@/firebase/app-check';
 import {
   Query,
   onSnapshot,
@@ -10,8 +10,6 @@ import {
   QuerySnapshot,
   CollectionReference,
 } from 'firebase/firestore';
-import { errorEmitter } from '@/firebase/error-emitter';
-import { FirestorePermissionError } from '@/firebase/errors';
 
 /** Utility type to add an 'id' field to a given type T. */
 export type WithId<T> = T & { id: string };
@@ -26,37 +24,18 @@ export interface UseCollectionResult<T> {
   error: FirestoreError | Error | null; // Error object, or null.
 }
 
-/* Internal implementation of Query:
-  https://github.com/firebase/firebase-js-sdk/blob/c5f08a9bc5da0d2b0207802c972d53724ccef055/packages/firestore/src/lite-api/reference.ts#L143
-*/
-export interface InternalQuery extends Query<DocumentData> {
-  _query: {
-    path: {
-      canonicalString(): string;
-      toString(): string;
-    }
-  }
-}
-
 function listenToCollection<T>(
   target: CollectionReference | Query,
   publish: (result: UseCollectionResult<T>) => void,
 ) {
-  return subscribeAfterAppCheck(target.firestore.app, () => onSnapshot(
+  return subscribeToRead(target.firestore, fail => onSnapshot(
     target,
     (snapshot: QuerySnapshot) => {
       const data = snapshot.docs.map(doc => ({ ...(doc.data() as T), id: doc.id }));
       publish({ data, isLoading: false, error: null });
     },
-    () => {
-      const path = target.type === 'collection'
-        ? (target as CollectionReference).path
-        : (target as InternalQuery)._query.path.canonicalString();
-      const error = new FirestorePermissionError({ operation: 'list', path });
-      publish({ data: null, isLoading: false, error });
-      errorEmitter.emit('permission-error', error);
-    }
-  ));
+    fail,
+  ), (error, recovering) => publish({ data: null, isLoading: recovering, error }));
 }
 
 /**

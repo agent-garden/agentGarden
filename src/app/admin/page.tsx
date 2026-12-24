@@ -3,7 +3,7 @@
 
 import { useState, useEffect, useMemo } from 'react';
 import { useUser, useFirestore, useCollection, markMemoized, useDoc } from '@/firebase';
-import { subscribeAfterAppCheck } from '@/firebase/app-check';
+import { subscribeToRead } from '@/firebase/app-check';
 import { useRouter } from 'next/navigation';
 import { 
   ShieldCheck, 
@@ -107,8 +107,12 @@ export default function AdminPage() {
 
     const startTime = Date.now();
     
+    const onNotificationError = (_error: Error, recovering: boolean) => {
+      if (!recovering) toast({ variant: 'destructive', title: 'Live notifications unavailable' });
+    };
+
     // Listen for new invite requests
-    const unsubRequests = subscribeAfterAppCheck(firestore.app, () => onSnapshot(collection(firestore, 'invite_requests'), (snapshot) => {
+    const unsubRequests = subscribeToRead(firestore, fail => onSnapshot(collection(firestore, 'invite_requests'), (snapshot) => {
       snapshot.docChanges().forEach((change) => {
         if (change.type === 'added') {
           const data = change.doc.data();
@@ -120,10 +124,10 @@ export default function AdminPage() {
           }
         }
       });
-    }));
+    }, fail), onNotificationError);
 
     // Listen for new agents
-    const unsubAgents = subscribeAfterAppCheck(firestore.app, () => onSnapshot(collection(firestore, 'agents'), (snapshot) => {
+    const unsubAgents = subscribeToRead(firestore, fail => onSnapshot(collection(firestore, 'agents'), (snapshot) => {
       snapshot.docChanges().forEach((change) => {
         if (change.type === 'added') {
           const data = change.doc.data();
@@ -135,7 +139,7 @@ export default function AdminPage() {
           }
         }
       });
-    }));
+    }, fail), onNotificationError);
 
     return () => {
       unsubRequests();

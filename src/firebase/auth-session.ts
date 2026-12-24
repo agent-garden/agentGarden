@@ -1,6 +1,7 @@
 import type { FirebaseApp } from 'firebase/app';
 import { getAuth, onAuthStateChanged, type Auth, type User } from 'firebase/auth';
-import { subscribeAfterAppCheck } from './app-check';
+import { startAppCheckMonitoring, subscribeAfterAppCheck } from './app-check';
+import { verificationFor } from './verification';
 
 interface AuthSession {
   auth: Auth;
@@ -8,15 +9,24 @@ interface AuthSession {
   userError: Error | null;
 }
 
-// getAuth itself starts the saved-account lookup. Delay its first call, not
-// just the observer, so Firebase can attach App Check on a full page reload.
+// Firebase starts the account lookup in getAuth and can silently clear the
+// saved user on a rejected lookup. In a rejection rehearsal, wait for a token
+// before that first call. Monitoring must still work with reCAPTCHA blocked.
 export function listenToAuth(app: FirebaseApp, publish: (session: AuthSession) => void) {
   return subscribeAfterAppCheck(app, () => {
-    const auth = getAuth(app);
-    return onAuthStateChanged(
-      auth,
-      user => publish({ auth, user, userError: null }),
-      error => publish({ auth, user: null, userError: error }),
-    );
+    function listen() {
+      const auth = getAuth(app);
+      return onAuthStateChanged(
+        auth,
+        user => publish({ auth, user, userError: null }),
+        error => publish({ auth, user: null, userError: error }),
+      );
+    }
+    if (process.env.NEXT_PUBLIC_APP_CHECK_AUTH_PREFLIGHT !== 'true' || !startAppCheckMonitoring(app)) {
+      return listen();
+    }
+    let stop: (() => void) | undefined;
+    const cancel = verificationFor(app).whenReady(() => { stop = listen(); });
+    return () => { cancel(); stop?.(); };
   });
 }

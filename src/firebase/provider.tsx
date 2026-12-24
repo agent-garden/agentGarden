@@ -4,8 +4,9 @@ import React, { createContext, useContext, ReactNode, useMemo, useSyncExternalSt
 import { FirebaseApp } from 'firebase/app';
 import { type DocumentReference, Firestore, type Query } from 'firebase/firestore';
 import type { Auth, User } from 'firebase/auth';
+import { Button } from '@/components/ui/button';
+import { listenToVerification, verificationFor } from './verification';
 import { listenToAuth } from './auth-session';
-import { FirebaseErrorListener } from '@/components/FirebaseErrorListener'
 
 interface FirebaseProviderProps {
   children: ReactNode;
@@ -86,7 +87,7 @@ export const FirebaseProvider: React.FC<FirebaseProviderProps> = ({
 
   return (
     <FirebaseContext.Provider value={contextValue}>
-      <FirebaseErrorListener />
+      <VerificationNotice app={firebaseApp} />
       {children}
     </FirebaseContext.Provider>
   );
@@ -138,3 +139,28 @@ export const useUser = (): UserHookResult => { // Renamed from useAuthUser
   const { user, isUserLoading, userError } = useFirebase(); // Leverages the main hook
   return { user, isUserLoading, userError };
 };
+
+/** Keep the retry action available even on routes waiting for the session. */
+export function VerificationNotice({ app, signIn = false, rejected = false }: {
+  app: FirebaseApp; signIn?: boolean; rejected?: boolean;
+}) {
+  const state = useFirebaseSnapshot(app, listenToVerification);
+  if (!state || (signIn ? state.waiting : !state.waiting)) return null;
+  if (state.status === 'ready') {
+    return rejected ? <p role="status" className="mb-4 text-sm">Verification complete. Please try your last action again.</p> : null;
+  }
+  const verification = verificationFor(app);
+  if (state.status === 'pending') return null;
+  return (
+    <div role="alert" className={signIn
+      ? 'mb-4 rounded-xl border bg-background p-4 text-sm'
+      : 'fixed bottom-4 left-1/2 z-50 w-[calc(100%-2rem)] max-w-md -translate-x-1/2 rounded-xl border bg-background p-4 text-sm shadow-lg'}>
+      <p>Browser verification is unavailable. Allow reCAPTCHA for Agent Garden and check your connection.</p>
+      {signIn && <p className="mt-1">If you were signed in, you may need to sign in again.</p>}
+      <Button type="button" variant="outline" size="sm" className="mt-3"
+        disabled={state.status === 'checking'} onClick={() => verification.retry?.()}>
+        {state.status === 'checking' ? 'Verifying…' : 'Retry verification'}
+      </Button>
+    </div>
+  );
+}
