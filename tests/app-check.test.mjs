@@ -263,9 +263,9 @@ function authFixture(options) {
   const services = load('index.ts').initializeFirebase();
   assert.equal(services.firestore.app, app);
   assert.deepEqual(starts, []);
-  const { listenToAuth } = load('auth-session.ts');
+  const { listenToAuth, checkSignedInProfile } = load('auth-session.ts');
   return {
-    ...f, app, auth, starts, listen: publish => listenToAuth(app, publish),
+    ...f, app, auth, starts, checkSignedInProfile, listen: publish => listenToAuth(app, publish),
     emit: user => next(user), reject: error => fail(error), stops: () => stops,
   };
 }
@@ -739,4 +739,61 @@ test('a cached token starts both preflights exactly once and rules denials remai
   assert.deepEqual(f.network, []);
   stop();
   stopAuth();
+});
+
+test('retrying a failed profile lookup uses the signed-in user and never restarts Auth', async () => {
+  const f = authFixture();
+  const user = { getIdToken: async () => 'test-only' };
+  const lookups = [];
+  const lookup = async token => {
+    lookups.push(token);
+    if (lookups.length === 1) throw new Error('unavailable');
+    return { hasProfile: true };
+  };
+  const check = () => f.checkSignedInProfile(user, () => true, lookup);
+  assert.equal(await check(), 'failed');
+  assert.equal(lookups.length, 1);
+  assert.equal(await check(), 'ready');
+  assert.deepEqual(lookups, ['test-only', 'test-only']);
+  assert.deepEqual(f.starts, []);
+});
+
+test('switching accounts discards stale tokens, profile responses and admin refreshes', async () => {
+  const { checkSignedInProfile } = authFixture();
+  for (const phase of ['token', 'lookup', 'error', 'refresh']) {
+    let current = true, lookups = 0, refreshes = 0;
+    const user = {
+      async getIdToken(force) {
+        if (force) refreshes++;
+        if (phase === (force ? 'refresh' : 'token')) current = false;
+        return 'test-only';
+      },
+    };
+    const result = await checkSignedInProfile(user, () => current, async () => {
+      lookups++;
+      if (phase === 'lookup' || phase === 'error') current = false;
+      if (phase === 'error') throw new Error('obsolete');
+      return { hasProfile: true, isAdmin: true };
+    });
+    assert.equal(result, 'stale', phase);
+    assert.equal(lookups, phase === 'token' ? 0 : 1);
+    assert.equal(refreshes, phase === 'refresh' ? 1 : 0);
+  }
+});
+
+test('a pending invite and a failed claim refresh have distinct recovery paths', async () => {
+  const { checkSignedInProfile } = authFixture();
+  let refreshes = 0;
+  const user = {
+    async getIdToken(force) {
+      if (force && ++refreshes === 1) throw new Error('refresh failed');
+      return 'test-only';
+    },
+  };
+  const check = profile => checkSignedInProfile(user, () => true, async () => profile);
+  assert.equal(await check({ hasProfile: false }), 'invite');
+  assert.equal(refreshes, 0);
+  assert.equal(await check({ hasProfile: true, isAdmin: true }), 'failed');
+  assert.equal(await check({ hasProfile: true, isAdmin: true }), 'ready');
+  assert.equal(refreshes, 2);
 });
