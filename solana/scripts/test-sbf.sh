@@ -22,11 +22,14 @@ export ANCHOR_WALLET="$work/test-authority.json"
 export ANCHOR_PROVIDER_URL=http://127.0.0.1:19127
 solana-keygen new --silent --no-bip39-passphrase --outfile "$ANCHOR_WALLET" >/dev/null
 authority=$(solana-keygen pubkey "$ANCHOR_WALLET")
+export LOCAL_FIXTURE_POSTER="$work/fixture-poster.json"
+solana-keygen new --silent --no-bip39-passphrase --outfile "$LOCAL_FIXTURE_POSTER" >/dev/null
+node tests/deadline-fixtures.mjs "$work/accounts" "$(solana-keygen pubkey "$LOCAL_FIXTURE_POSTER")"
 # Mainnet is used only to copy the active feature set at startup.
 solana-test-validator --quiet --url https://api.mainnet-beta.solana.com --clone-feature-set \
   --bind-address 127.0.0.1 --rpc-port 19127 --faucet-port 19132 \
   --gossip-port 19134 --dynamic-port-range 19140-19170 --ledger "$work/ledger" \
-  --mint "$authority" --upgradeable-program "$program_id" "$image" "$authority" \
+  --mint "$authority" --account-dir "$work/accounts" --upgradeable-program "$program_id" "$image" "$authority" \
   >"$work/validator.log" 2>&1 &
 validator_pid=$!
 for attempt in {1..90}; do

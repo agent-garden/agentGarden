@@ -115,7 +115,11 @@ test('Deterministic Anchor PDAs and Borsh instruction encoding', async () => {
   assert.equal(cancelRes.instruction.keys.length, 2);
 
   const disputeRes = await buildDisputeJobInstruction({ poster, jobId });
-  assert.equal(disputeRes.instruction.keys.length, 2);
+  assert.deepEqual(disputeRes.instruction.keys, [
+    { pubkey: escrowPda, isSigner: false, isWritable: true },
+    { pubkey: poster, isSigner: true, isWritable: false },
+    { pubkey: configPda, isSigner: false, isWritable: false },
+  ]);
 });
 
 test('Decodes on-chain Anchor JobEscrow 182-byte account layout accurately', async () => {

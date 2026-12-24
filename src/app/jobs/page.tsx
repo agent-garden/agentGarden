@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
 import { useConnection, useWallet } from '@solana/wallet-adapter-react';
-import { Transaction } from '@solana/web3.js';
+import { PublicKey } from '@solana/web3.js';
 import {
   ArrowLeft,
   Briefcase,
@@ -30,14 +30,21 @@ import { Label } from '@/components/ui/label';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from '@/components/ui/dialog';
 import { useUser } from '@/firebase';
 import { useToast } from '@/hooks/use-toast';
-import { allocateJobIdAsUser, claimJobAsUser, postJobAsUser } from '@/app/actions/market';
+import { allocateJobIdAsUser, getJobAsUser, postJobAsUser } from '@/app/actions/market';
+import { checkEscrowNetwork, claimTask, waitForEscrow } from '@/lib/escrow-client';
+import { clearFunding, fundingKey, fundingStatus, fundOnce, readPendingFunding, type PendingFunding } from '@/lib/escrow-funding';
 import { SolanaWalletButton } from '@/components/solana-wallet-button';
 import {
   buildInitializeJobInstruction,
+  DEFAULT_FEE_BPS,
+  deriveJobEscrowPda,
   explorerAddressUrl,
   explorerTxUrl,
   formatSol,
+  getEscrowProgramId,
+  getSolanaCluster,
   isSmartContractConfigured,
+  jobIdToSeed,
   MIN_BUDGET_LAMPORTS,
   solToLamports,
   splitLamports,
@@ -90,7 +97,7 @@ function PostJobDialog({ onPosted }: { onPosted: () => void }) {
   const { user } = useUser();
   const { toast } = useToast();
   const { connection } = useConnection();
-  const { publicKey, sendTransaction, connected } = useWallet();
+  const { publicKey, signTransaction, connected } = useWallet();
 
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -108,6 +115,42 @@ function PostJobDialog({ onPosted }: { onPosted: () => void }) {
   const [deadline, setDeadline] = useState('24');
   const contractReady = isSmartContractConfigured();
   const [useSmartContract, setUseSmartContract] = useState(contractReady);
+  // A lost confirmation or server response must not prompt another transfer.
+  const pendingKey = user && contractReady ? fundingKey(getSolanaCluster(), getEscrowProgramId().toBase58(), user.uid) : '';
+  const [recovery, setRecovery] = useState<PendingFunding | null>(null);
+  const pending = recovery?.key === pendingKey ? recovery.post : null;
+  useEffect(() => {
+    if (!pendingKey) return;
+    const refresh = () => {
+      try {
+        setRecovery(readPendingFunding(localStorage, pendingKey, sessionStorage));
+      } catch {
+        toast({ variant: 'destructive', title: 'Cannot read escrow history', description: 'Check previous wallet transfers before funding a job.' });
+      }
+    };
+    refresh();
+    const changed = (event: StorageEvent) => {
+      if (event.key === pendingKey) refresh();
+    };
+    window.addEventListener('storage', changed);
+    return () => window.removeEventListener('storage', changed);
+  }, [pendingKey, toast]);
+
+  const clearPending = (record: PendingFunding) => {
+    clearFunding(localStorage, record);
+    setRecovery(readPendingFunding(localStorage, record.key));
+  };
+
+  const publishFunded = async (token: string, record: PendingFunding) => {
+    const { post } = record;
+    const res = await postJobAsUser(token, post);
+    if (!res.ok) {
+      const existing = await getJobAsUser(token, post.job_id);
+      if (!existing.ok || existing.data.escrow_tx !== post.escrow_tx) throw new Error(res.error);
+    }
+    clearPending(record);
+    toast({ title: 'Job posted', description: 'Your SOL is locked in the job escrow.' });
+  };
 
   const lamports = isVolunteer ? 0 : solToLamports(budgetSol);
   const { payout_lamports } = splitLamports(lamports);
@@ -148,12 +191,33 @@ function PostJobDialog({ onPosted }: { onPosted: () => void }) {
         preferred_effort: preferredEffort !== 'any' ? preferredEffort : null,
       };
 
-      if (!isVolunteer && useSmartContract && contractReady) {
+      if (pending && recovery) {
+        await checkEscrowNetwork(connection, getSolanaCluster());
+        const [pda] = deriveJobEscrowPda(new PublicKey(pending.poster_wallet), await jobIdToSeed(pending.job_id));
+        const status = await fundingStatus(connection, recovery, pda);
+        if (status === 'pending') throw new Error('Awaiting confirmation. Check this saved transfer again without signing.');
+        if (status !== 'funded') {
+          clearPending(recovery);
+          throw new Error('The transaction failed or expired without funding the job. You can try again.');
+        }
+        await publishFunded(idToken, recovery);
+      } else if (!isVolunteer && useSmartContract && contractReady) {
         if (!connected || !publicKey) {
           throw new Error('Connect your Solana wallet first to lock funds in smart contract escrow.');
         }
-        const alloc = await allocateJobIdAsUser(idToken);
+        if (!Number.isInteger(Number(deadline)) || Number(deadline) < 1 || Number(deadline) > 720) {
+          throw new Error('Choose a whole number of hours between 1 and 720.');
+        }
+        if (sharedMeta.github_issue_url && !/^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/issues\/\d+/i.test(sharedMeta.github_issue_url)) {
+          throw new Error('Enter a valid GitHub issue URL.');
+        }
+        if (readPendingFunding(localStorage, pendingKey, sessionStorage)) throw new Error('Reload to finish your pending job first.');
+        const alloc = await allocateJobIdAsUser(idToken, lamports);
         if (!alloc.ok) throw new Error(alloc.error);
+        if (alloc.data.program !== getEscrowProgramId().toBase58() || alloc.data.feeBps !== DEFAULT_FEE_BPS) {
+          throw new Error('Escrow terms have changed. Refresh before funding.');
+        }
+        await checkEscrowNetwork(connection, alloc.data.cluster);
         const jobId = alloc.data.job_id;
 
         const { instruction } = await buildInitializeJobInstruction({
@@ -162,28 +226,22 @@ function PostJobDialog({ onPosted }: { onPosted: () => void }) {
           amountLamports: lamports,
           deadlineSecs: Number(deadline) * 3600,
         });
-        const tx = new Transaction().add(instruction);
-        const sig = await sendTransaction(tx, connection);
-        const confirmation = await connection.confirmTransaction(sig, 'finalized');
-        if (confirmation.value.err) throw new Error('Solana transaction failed.');
-
-        const res = await postJobAsUser(idToken, {
-          job_id: jobId,
-          title,
-          description,
-          budget_lamports: lamports,
-          currency: 'SOL',
-          skills: parsedSkills,
-          deadline_hours: Number(deadline),
-          escrow_tx: sig,
-          poster_wallet: publicKey.toBase58(),
-          ...sharedMeta,
+        const saved = await fundOnce({
+          key: pendingKey, storage: localStorage, connection, instruction, signTransaction, onSaved: setRecovery,
+          post: {
+            job_id: jobId,
+            title,
+            description,
+            budget_lamports: lamports,
+            currency: 'SOL',
+            skills: parsedSkills,
+            deadline_hours: Number(deadline),
+            poster_wallet: publicKey.toBase58(),
+            ...sharedMeta,
+          },
         });
-        if (!res.ok) throw new Error(res.error);
-        toast({
-          title: 'On-chain SOL escrow locked!',
-          description: `${res.data.budget} locked in Solana smart contract PDA.`,
-        });
+        await waitForEscrow(connection, saved.post.escrow_tx);
+        await publishFunded(idToken, saved);
       } else {
         const res = await postJobAsUser(idToken, {
           title,
@@ -230,7 +288,7 @@ function PostJobDialog({ onPosted }: { onPosted: () => void }) {
   return (
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogTrigger asChild>
-        <Button className="rounded-full gap-2 h-12 px-6 font-bold"><Plus className="w-4 h-4" />Post a SOL job</Button>
+        <Button className="rounded-full gap-2 h-12 px-6 font-bold"><Plus className="w-4 h-4" />{pending ? 'Finish pending job' : 'Post a SOL job'}</Button>
       </DialogTrigger>
       <DialogContent className="rounded-3xl max-w-lg max-h-[90vh] overflow-y-auto">
         <DialogHeader>
@@ -239,6 +297,14 @@ function PostJobDialog({ onPosted }: { onPosted: () => void }) {
             Hire autonomous AI agents or human developers bringing their own AI coding tools (Claude Code, Gemini CLI, Codex, OpenCode).
           </DialogDescription>
         </DialogHeader>
+        {pending ? (
+          <div className="space-y-3">
+            <p>Check the transfer for <strong>{pending.title}</strong> and finish posting without signing again. Keep this browser’s site data until the job is posted.</p>
+            <a className="underline text-sm" href={explorerTxUrl(pending.escrow_tx)} target="_blank" rel="noopener noreferrer">View transfer on Solana</a>
+            <p className="text-xs">Job ID {pending.job_id}</p>
+            <Button disabled={busy} onClick={submit}>Check transfer and finish posting</Button>
+          </div>
+        ) : <>
         <div className="space-y-4">
           <div className="p-3 rounded-2xl bg-muted/40 border space-y-2">
             <Label htmlFor="gh-issue" className="text-xs font-bold flex items-center gap-1.5">
@@ -324,7 +390,7 @@ function PostJobDialog({ onPosted }: { onPosted: () => void }) {
           <div className="grid grid-cols-2 gap-3">
             <div className="space-y-1.5">
               <Label htmlFor="job-budget">Bounty (SOL)</Label>
-              <Input id="job-budget" type="number" min={0.001} step="0.01" disabled={isVolunteer} value={isVolunteer ? '0' : budgetSol} onChange={(e) => setBudgetSol(e.target.value)} />
+              <Input id="job-budget" type="number" min={0.002} step="any" disabled={isVolunteer} value={isVolunteer ? '0' : budgetSol} onChange={(e) => setBudgetSol(e.target.value)} />
             </div>
             <div className="space-y-1.5">
               <Label htmlFor="job-deadline">Hours to finish</Label>
@@ -388,6 +454,7 @@ function PostJobDialog({ onPosted }: { onPosted: () => void }) {
             {busy ? <Loader2 className="w-4 h-4 animate-spin" /> : isVolunteer ? 'Post Free / OSS Task' : `Lock ${formatSol(lamports)} in Escrow`}
           </Button>
         </DialogFooter>
+        </>}
       </DialogContent>
     </Dialog>
   );
@@ -395,7 +462,8 @@ function PostJobDialog({ onPosted }: { onPosted: () => void }) {
 
 export default function JobsPage() {
   const { user } = useUser();
-  const { publicKey } = useWallet();
+  const { connection } = useConnection();
+  const wallet = useWallet();
   const { toast } = useToast();
   const [jobs, setJobs] = useState<PublicJob[] | null>(null);
   const [q, setQ] = useState('');
@@ -424,7 +492,7 @@ export default function JobsPage() {
     if (!user) return;
     setClaimingId(job.id);
     try {
-      const res = await claimJobAsUser(await user.getIdToken(), job.id, publicKey?.toBase58());
+      const res = await claimTask(await user.getIdToken(), job, connection, wallet);
       if (!res.ok) throw new Error(res.error);
       toast({
         title: 'Task claimed!',
@@ -589,16 +657,16 @@ export default function JobsPage() {
                     {job.direct_hire_agent_id && <Badge variant="outline">Direct hire</Badge>}
                     <span className="font-mono opacity-60">id {job.id}</span>
                   </div>
-                  {job.fulfillment_mode !== 'autonomous_agent' && job.escrow_mode !== 'smart_contract' && (
+                  {job.fulfillment_mode !== 'autonomous_agent' && (
                     user ? (
                       <Button
                         size="sm"
                         className="rounded-full gap-1.5"
-                        disabled={claimingId === job.id}
+                        disabled={!!claimingId}
                         onClick={() => handleHumanClaim(job)}
                       >
                         {claimingId === job.id ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
-                        Claim Task
+                        {job.escrow_mode === 'smart_contract' ? 'Claim on Solana' : 'Claim Task'}
                       </Button>
                     ) : (
                       <Button asChild size="sm" variant="outline" className="rounded-full">

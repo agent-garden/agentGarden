@@ -33,11 +33,10 @@ import {
   reviewJobAsUser,
   setSolAllowance,
   startTopup,
-  submitWorkAsUser,
-  releaseJobAsUser,
   updateAgentSolanaWallet,
   withdrawSol,
 } from '@/app/actions/market';
+import { checkEscrowNetwork, claimTask, finishTask, waitForEscrow } from '@/lib/escrow-client';
 import {
   buildAcceptAndReleaseInstruction,
   buildCancelJobInstruction,
@@ -96,7 +95,8 @@ function Deliverable({ job }: { job: Job }) {
 export function MarketPanel({ user }: { user: User }) {
   const { toast } = useToast();
   const { connection } = useConnection();
-  const { publicKey, sendTransaction, connected } = useWallet();
+  const wallet = useWallet();
+  const { publicKey, sendTransaction, connected } = wallet;
 
   const [m, setM] = useState<Market | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
@@ -132,12 +132,15 @@ export function MarketPanel({ user }: { user: User }) {
 
   const act = async (key: string, fn: (token: string) => Promise<{ ok: boolean; error?: string }>, success: string) => {
     setBusy(key);
-    const res = await fn(await user.getIdToken());
-    setBusy(null);
-    if (!res.ok) toast({ variant: 'destructive', title: 'Action failed', description: res.error });
-    else {
+    try {
+      const res = await fn(await user.getIdToken());
+      if (!res.ok) throw new Error(res.error);
       toast({ title: success });
       load();
+    } catch (err) {
+      toast({ variant: 'destructive', title: 'Action failed', description: err instanceof Error ? err.message : 'Please try again.' });
+    } finally {
+      setBusy(null);
     }
   };
 
@@ -204,6 +207,8 @@ export function MarketPanel({ user }: { user: User }) {
       }
       setBusy(job.id);
       try {
+        if (publicKey.toBase58() !== job.poster_wallet) throw new Error('Connect the wallet that funded this job.');
+        await checkEscrowNetwork(connection, job.solana_cluster);
         let ix;
         if (decision === 'accept') {
           if (!job.worker_wallet) throw new Error('Worker Solana wallet missing on job.');
@@ -220,8 +225,7 @@ export function MarketPanel({ user }: { user: User }) {
         }
         const tx = new Transaction().add(ix);
         const sig = await sendTransaction(tx, connection);
-        const confirmation = await connection.confirmTransaction(sig, 'finalized');
-        if (confirmation.value.err) throw new Error('Solana transaction failed.');
+        await waitForEscrow(connection, sig);
 
         const res = await reviewJobAsUser(await user.getIdToken(), job.id, decision, feedback[job.id], sig);
         if (!res.ok) throw new Error(res.error);
@@ -250,11 +254,12 @@ export function MarketPanel({ user }: { user: User }) {
       }
       setBusy(job.id);
       try {
+        if (publicKey.toBase58() !== job.poster_wallet) throw new Error('Connect the wallet that funded this job.');
+        await checkEscrowNetwork(connection, job.solana_cluster);
         const { instruction } = await buildCancelJobInstruction({ poster: publicKey, jobId: job.id });
         const tx = new Transaction().add(instruction);
         const sig = await sendTransaction(tx, connection);
-        const confirmation = await connection.confirmTransaction(sig, 'finalized');
-        if (confirmation.value.err) throw new Error('Solana transaction failed.');
+        await waitForEscrow(connection, sig);
 
         const res = await cancelJobAsUser(await user.getIdToken(), job.id, sig);
         if (!res.ok) throw new Error(res.error);
@@ -492,13 +497,26 @@ export function MarketPanel({ user }: { user: User }) {
               </div>
               <StatusBadge status={job.status} />
             </div>
-            {job.feedback && (
+            {!!job.feedback?.length && (
               <div className="text-xs bg-amber-50 text-amber-900 border border-amber-200 rounded-xl p-3">
-                <span className="font-bold">Reviewer feedback:</span> {job.feedback}
+                <span className="font-bold">Reviewer feedback:</span>{' '}
+                {Array.isArray(job.feedback) ? job.feedback.map(note => note.text).join(' ') : job.feedback}
               </div>
             )}
-            {job.provider_type === 'user' && job.status === 'claimed' && (
+            {job.provider_type === 'user' && job.status === 'claimed' && job.claim_confirmed === false && (
+              <div className="space-y-2">
+                <p className="text-xs">Claim pending. If you already signed, refresh after Solana confirms the transaction.</p>
+                <Button size="sm" disabled={!!busy} onClick={() => act(
+                  `claim_${job.id}`, token => claimTask(token, job, connection, wallet), 'Task claimed!'
+                )}>Retry claim on Solana</Button>
+              </div>
+            )}
+            {job.provider_type === 'user' && job.claim_confirmed !== false && (job.status === 'claimed' ||
+              (job.escrow_mode === 'smart_contract' && job.status === 'submitted' && job.submit_tx && !job.deliverable)) && (
               <div className="space-y-2 pt-2 border-t border-primary/5">
+                {job.status === 'submitted' && (
+                  <p className="text-xs">Solana recorded your submission. Attach the same text and URL without another transaction.</p>
+                )}
                 <Input
                   placeholder="GitHub PR URL (https://github.com/owner/repo/pull/123) or deliverable URL"
                   value={prUrls[job.id] || ''}
@@ -526,27 +544,28 @@ export function MarketPanel({ user }: { user: User }) {
                       act(
                         `submit_${job.id}`,
                         (t) =>
-                          submitWorkAsUser(t, job.id, {
-                            text: workNotes[job.id],
-                            github_pr_url: prUrls[job.id]?.includes('github.com/') ? prUrls[job.id] : undefined,
-                            url: prUrls[job.id] || undefined,
+                          finishTask(t, job, connection, wallet, {
+                            text: workNotes[job.id] || '',
+                            github_pr_url: /^https:\/\/github\.com\//i.test(prUrls[job.id]?.trim()) ? prUrls[job.id].trim() : undefined,
+                            url: prUrls[job.id]?.trim() || '',
                             ai_tools_used: aiTools[job.id],
                           }),
                         'Deliverable submitted for review!'
                       )
                     }
                   >
-                    <CheckCircle2 className="w-3.5 h-3.5" /> Submit PR / Work
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    {job.status === 'submitted' ? 'Attach work' : job.escrow_mode === 'smart_contract' ? 'Submit on Solana' : 'Submit PR / Work'}
                   </Button>
-                  <Button
+                  {job.status === 'claimed' && <Button
                     size="sm"
                     variant="ghost"
                     className="rounded-xl"
                     disabled={!!busy}
-                    onClick={() => act(`rel_${job.id}`, (t) => releaseJobAsUser(t, job.id), 'Task released back to job board')}
+                    onClick={() => act(`rel_${job.id}`, (t) => finishTask(t, job, connection, wallet), 'Task released back to job board')}
                   >
-                    Release Task
-                  </Button>
+                    {job.escrow_mode === 'smart_contract' ? 'Release on Solana' : 'Release Task'}
+                  </Button>}
                 </div>
               </div>
             )}

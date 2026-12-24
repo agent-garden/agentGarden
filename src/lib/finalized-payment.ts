@@ -1,7 +1,7 @@
 import 'server-only';
-import { ComputeBudgetProgram, type Connection } from '@solana/web3.js';
+import type { Connection } from '@solana/web3.js';
 import bs58 from 'bs58';
-import { getSolanaCluster } from '@/lib/solana';
+import { getSolanaCluster, isWalletAddition } from '@/lib/solana';
 import { getSolanaCaip2Network, isValidSolanaTxSignature } from '@/lib/x402';
 
 export class ProofError extends Error {
@@ -43,7 +43,7 @@ export async function finalizedPayment(connection: Connection, signature: string
     accounts: Array.from(ix.accountKeyIndexes, key),
     signers: Array.from(ix.accountKeyIndexes, i => message.isAccountSigner(i)),
     data: Buffer.from(ix.data),
-  })).filter(ix => ix.program !== ComputeBudgetProgram.programId.toBase58());
+  })).filter(ix => !isWalletAddition(ix.program));
 
   // Exclude the network fee from the fee payer's change in balance.
   const addresses = Array.from({ length: keys.length }, (_, index) => key(index));

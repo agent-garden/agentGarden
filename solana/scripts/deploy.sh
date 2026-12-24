@@ -1,29 +1,58 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Build and deploy the Agent Garden Solana Escrow smart contract.
-# Requires: rustc, cargo, solana-cli, anchor-cli
-
+# First deployment only. This spends SOL. For read-only estimates use mainnet-check.mjs.
+# Usage: ./scripts/deploy.sh <cluster> <treasury>
+# Mainnet uses the local address book. Other networks require ATTESTOR_PUBKEY.
 cd "$(dirname "$0")/.."
 source scripts/agave-env.sh
 CLUSTER="${1:-devnet}"
-TREASURY="${2:-$(solana address)}"
-echo "Building agent_garden_escrow for cluster: $CLUSTER"
+case "$CLUSTER" in
+  mainnet-beta) : "${2:?Pass the intended mainnet treasury address explicitly.}" ;;
+  devnet|testnet|localnet) ;;
+  *) echo 'Use mainnet-beta, devnet, testnet or localnet.' >&2; exit 1 ;;
+esac
 
-./scripts/build-sbf.sh
-
-PROGRAM_KEYPAIR="target/deploy/agent_garden_escrow-keypair.json"
-PROGRAM_ID=$(solana address -k "$PROGRAM_KEYPAIR")
-COMPILED_ID=$(node -p "require('./target/idl/agent_garden_escrow.json').address")
-if [[ "$PROGRAM_ID" != "$COMPILED_ID" ]]; then
-  echo 'Program keypair does not match the compiled escrow address.' >&2
-  exit 1
+# Use one endpoint and the same file signer for upload, upgrade authority and setup.
+DEFAULT_RPC="https://api.${CLUSTER}.solana.com"
+if [[ "$CLUSTER" == localnet ]]; then DEFAULT_RPC="http://127.0.0.1:8899"; fi
+export SOLANA_RPC_URL="${SOLANA_RPC_URL:-${NEXT_PUBLIC_SOLANA_RPC_URL:-$DEFAULT_RPC}}"
+# The native uploader cannot set AgentGarden's Origin and passes its URL in argv.
+node --input-type=module -e 'import { checkUploadRpc } from "./scripts/operator-rpc.mjs"; checkUploadRpc(process.env.SOLANA_RPC_URL)'
+if [[ "$CLUSTER" == mainnet-beta ]]; then
+  key_dir="$HOME/.config/agent-garden/mainnet"
+  if [[ -n "${SOLANA_KEYPAIR:-}" && "$SOLANA_KEYPAIR" != "$key_dir/deployer-keypair.json" ]]; then
+    echo 'Unexpected SOLANA_KEYPAIR override for mainnet.' >&2
+    exit 1
+  fi
+  export SOLANA_KEYPAIR="$key_dir/deployer-keypair.json"
+  PROGRAM_KEYPAIR="$key_dir/program-keypair.json"
+else
+  export SOLANA_KEYPAIR="${SOLANA_KEYPAIR:-$HOME/.config/solana/id.json}"
+  PROGRAM_KEYPAIR="target/deploy/agent_garden_escrow-keypair.json"
 fi
-echo "Program ID: $PROGRAM_ID"
+PAYER=$(solana-keygen pubkey "$SOLANA_KEYPAIR")
+TREASURY="${2:-${NEXT_PUBLIC_SOLANA_TREASURY:-$PAYER}}"
+PROGRAM_ID=$(solana-keygen pubkey "$PROGRAM_KEYPAIR")
 
-solana program deploy target/deploy/agent_garden_escrow.so \
+image=target/deploy/agent_garden_escrow.so
+if [[ "$CLUSTER" == mainnet-beta ]]; then
+  # Pin the bytes that the CLI will read, even if another local build runs.
+  upload_dir=$(mktemp -d "$PWD/target/escrow-upload.XXXXXXXX")
+  trap 'rm -f "$upload_dir/escrow.so"; rmdir "$upload_dir"' EXIT
+  cp "$image" "$upload_dir/escrow.so"
+  image="$upload_dir/escrow.so"
+else
+  ./scripts/build-sbf.sh
+fi
+node scripts/preflight.mjs "$CLUSTER" "$TREASURY" "$PROGRAM_ID" "$PAYER" "$image"
+
+solana program deploy "$image" \
   --program-id "$PROGRAM_KEYPAIR" \
-  --url "$CLUSTER" \
+  --keypair "$SOLANA_KEYPAIR" \
+  --fee-payer "$SOLANA_KEYPAIR" \
+  --upgrade-authority "$SOLANA_KEYPAIR" \
+  --url "$SOLANA_RPC_URL" \
   --use-rpc \
   --with-compute-unit-price 50000
 

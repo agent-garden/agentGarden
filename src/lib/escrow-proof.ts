@@ -5,7 +5,7 @@ import type { DocumentData } from 'firebase-admin/firestore';
 import { finalizedPayment, ProofError, type FinalizedPayment } from '@/lib/finalized-payment';
 import {
   deriveJobEscrowPda, derivePlatformConfigPda, getEscrowProgramId, getSolanaCluster,
-  getTreasuryAddress, isSmartContractConfigured, splitLamports,
+  getTreasuryAddress, isSmartContractConfigured, LEGACY_MAX_FEE_BPS, MAX_FEE_BPS, splitLamports,
 } from '@/lib/solana';
 
 const actions = [
@@ -74,7 +74,7 @@ function decodeInstruction(payment: FinalizedPayment, job: DocumentData) {
         created.readBigUInt64LE(72) === BigInt(job.budget_lamports) && created.subarray(82).equals(seed),
         'Missing or inconsistent escrow creation event.');
       receipt.fee_bps = created.readUInt16LE(80);
-      requireProof(receipt.fee_bps <= 5000, 'Invalid escrow fee.');
+      requireProof(receipt.fee_bps <= LEGACY_MAX_FEE_BPS, 'Invalid escrow fee.');
       break;
     }
     case 'claim_job':
@@ -91,7 +91,8 @@ function decodeInstruction(payment: FinalizedPayment, job: DocumentData) {
       check([config, escrow, poster], [2]);
       break;
     case 'dispute_job':
-      check([escrow, poster], [1]);
+      // Older finalized disputes predate the on-chain review window check.
+      check(accounts.length === 2 ? [escrow, poster] : [escrow, poster, config], [1]);
       break;
     case 'cancel_job':
       check([escrow, poster], [1]);
@@ -138,6 +139,10 @@ export async function verifyEscrow(
   const payment = await finalizedPayment(connection, signature);
   const receipt = await verifyPayment(connection, job, payment);
   requireProof(receipt.action === expected, 'Wrong escrow instruction for this action.');
+  // Historical settlement replays JobCreated below, without registering a new listing.
+  if (expected === 'initialize_job') {
+    requireProof(receipt.fee_bps !== null && receipt.fee_bps <= MAX_FEE_BPS, 'New escrow fee exceeds 25%.');
+  }
   return receipt;
 }
 
@@ -148,7 +153,7 @@ async function verifyPayment(connection: Connection, job: DocumentData, payment:
 
   // Historical jobs predate the fee snapshot in Firestore.
   const fee = job.fee_bps ?? decodeInstruction(await finalizedPayment(connection, job.escrow_tx), job).fee_bps;
-  requireProof(Number.isInteger(fee) && fee >= 0 && fee <= 5000, 'Missing funded fee.');
+  requireProof(Number.isInteger(fee) && fee >= 0 && fee <= LEGACY_MAX_FEE_BPS, 'Missing funded fee.');
   receipt.fee_bps = fee;
   const amount = job.budget_lamports;
   const balance = payment.balance(job.escrow_pda);

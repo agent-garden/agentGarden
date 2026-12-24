@@ -2,13 +2,13 @@
 // All chain responses are synthetic. The only database is the loopback emulator.
 import { after, test, mock } from 'node:test';
 import assert from 'node:assert/strict';
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { createRequire, registerHooks } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 import bs58 from 'bs58';
-import { Keypair, PublicKey, SystemProgram, Transaction, TransactionInstruction } from '@solana/web3.js';
+import { ComputeBudgetProgram, Keypair, PublicKey, SystemProgram, Transaction, TransactionInstruction } from '@solana/web3.js';
 
 if (!/^127\.0\.0\.1:\d+$/.test(process.env.FIRESTORE_EMULATOR_HOST || '')) throw new Error('Local Firestore emulator required.');
 const require = createRequire(import.meta.url);
@@ -49,6 +49,7 @@ const admin = require('firebase-admin');
 admin.initializeApp({ projectId: process.env.GCLOUD_PROJECT });
 const db = admin.firestore();
 const market = require('@/lib/market');
+const { verifyEscrow } = require('@/lib/escrow-proof');
 const sol = require('@/lib/solana');
 const rpc = require('@/lib/solana-server').getSolanaConnection();
 const endpoint = require('@/lib/agent-endpoint');
@@ -83,7 +84,7 @@ function finalized(sig, payer, instructions, changes, closing) {
   });
 }
 
-async function disputed(pay) {
+async function disputed(pay, { shareBps, feeBps = 1000 } = {}) {
   const id = randomUUID();
   const [pda] = sol.deriveJobEscrowPda(poster, await sol.jobIdToSeed(id));
   const [config] = sol.derivePlatformConfigPda();
@@ -93,22 +94,169 @@ async function disputed(pay) {
     id, title: 'Local test', status: 'disputed', escrow_mode: 'smart_contract', currency: 'SOL',
     poster_wallet: poster.toBase58(), worker_wallet: worker.toBase58(), solana_cluster: 'localnet',
     poster_owner_id: 'poster-' + id, provider_owner_id: 'worker-' + id, provider_id: 'agent-' + id,
-    budget_lamports: 2_000_000, fee_bps: 1000, escrow_pda: pda.toBase58(), dispute_tx: previous,
+    budget_lamports: 2_000_000, fee_bps: feeBps, escrow_pda: pda.toBase58(), dispute_tx: previous,
   });
   const sig = signature();
+  const decision = Buffer.alloc(shareBps == null ? 1 : 2);
+  if (shareBps == null) decision.writeUInt8(Number(pay));
+  else decision.writeUInt16LE(shareBps);
   const ix = new TransactionInstruction({
     programId,
     keys: [config, pda, poster, worker, treasury, authority].map((pubkey, i) =>
       ({ pubkey, isSigner: i === 5, isWritable: i > 0 && i < 5 })),
-    data: Buffer.concat([await sol.anchorDiscriminator('resolve_dispute'), Buffer.from([Number(pay)])]),
+    data: Buffer.concat([await sol.anchorDiscriminator(shareBps == null ? 'resolve_dispute' : 'resolve_dispute_split'), decision]),
   });
   finalized(sig, authority, [ix], {
     [pda]: -2_800_000, [poster]: pay ? 800_000 : 2_800_000,
-    [worker]: pay ? 1_800_000 : 0, [treasury]: pay ? 200_000 : 0,
+    [worker]: pay ? 2_000_000 - feeBps * 200 : 0, [treasury]: pay ? feeBps * 200 : 0,
   }, pda.toBase58());
   history.set(pda.toBase58(), [sig, previous]);
   return { id, sig, ref, pda, previous };
 }
+
+test('a fifth pending claim can retry only with its reserved wallet and still needs finalized proof', async t => {
+  const actor = { kind: 'user', uid: randomUUID() };
+  const id = randomUUID();
+  const opts = { worker_wallet: worker.toBase58() };
+  const jobs = db.collection('jobs');
+  const ref = jobs.doc(id);
+  const { instruction, jobEscrow } = await sol.buildClaimJobInstruction({ poster, worker, attestor: authority, jobId: id });
+  const previous = signature();
+  const fields = {
+    id, status: 'open', escrow_mode: 'smart_contract', solana_cluster: 'localnet',
+    poster_wallet: poster.toBase58(), escrow_pda: jobEscrow.toBase58(), escrow_tx: previous, deadline_hours: 24,
+  };
+  await ref.set(fields);
+  await Promise.all(Array.from({ length: market.MAX_ACTIVE_CLAIMS - 1 }, () =>
+    jobs.doc().set({ status: 'claimed', provider_id: actor.uid })));
+  const server = require('@/lib/solana-server');
+  let state = { status: 'open' };
+  t.mock.method(server, 'fetchOnChainJobEscrow', async () => ({ state }));
+  const build = t.mock.method(server, 'buildAttestedClaimTx', async () => ({}));
+  const prepare = () => market.prepareClaimTx(actor, id, opts);
+  await prepare();
+  const sixth = jobs.doc();
+  await sixth.set({ ...fields, id: sixth.id });
+  await assert.rejects(market.prepareClaimTx(actor, sixth.id, opts), { status: 429 });
+  await sixth.delete();
+  await assert.rejects(market.prepareClaimTx(actor, id, { worker_wallet: treasury.toBase58() }), /Retry with the wallet/);
+  assert.equal(build.mock.callCount(), 1);
+  const retry = await prepare();
+  assert.equal(retry.job.worker_wallet, opts.worker_wallet);
+  assert.equal(retry.job.claim_confirmed, false);
+
+  state = { status: 'claimed', worker: opts.worker_wallet, claimed_at: Math.floor(Date.now() / 1000) };
+  const sig = signature();
+  finalized(sig, worker, [instruction], {});
+  history.set(jobEscrow.toBase58(), [sig, previous]);
+  await assert.rejects(market.claimJob(actor, id, { ...opts, claim_tx: previous }), /next finalized/);
+  const confirmed = await market.claimJob(actor, id, { ...opts, claim_tx: sig });
+  assert.equal(confirmed.claim_confirmed, true);
+  assert.equal(confirmed.worker_wallet, opts.worker_wallet);
+  assert.equal(confirmed.claim_tx, sig);
+});
+
+test('a changed reservation cannot be overwritten between claim preparation and commit', async t => {
+  const id = randomUUID();
+  const actor = { kind: 'user', uid: randomUUID() };
+  const ref = db.collection('jobs').doc(id);
+  await ref.set({
+    id, status: 'claimed', escrow_mode: 'smart_contract', poster_wallet: poster.toBase58(),
+    provider_id: actor.uid, worker_wallet: worker.toBase58(), claim_confirmed: false,
+  });
+  const server = require('@/lib/solana-server');
+  t.mock.method(server, 'fetchOnChainJobEscrow', async () => ({ state: { status: 'open' } }));
+  t.mock.method(server, 'buildAttestedClaimTx', async () => {
+    await ref.update({ worker_wallet: treasury.toBase58() });
+    return {};
+  });
+  await assert.rejects(market.prepareClaimTx(actor, id, { worker_wallet: worker.toBase58() }), /Retry with the wallet/);
+  assert.equal((await ref.get()).get('worker_wallet'), treasury.toBase58());
+  await ref.delete();
+});
+
+test('new escrow fees stop at 25% while legacy funding still settles at its original rate', async () => {
+  const { id, sig, ref, pda } = await disputed(true, { feeBps: 5000 });
+  const escrowTx = signature();
+  await ref.update({ fee_bps: null, escrow_tx: escrowTx, deadline_hours: 24 });
+  const job = (await ref.get()).data();
+  const { instruction, jobSeed } = await sol.buildInitializeJobInstruction({
+    poster, jobId: id, amountLamports: job.budget_lamports, deadlineSecs: 86400,
+  });
+  finalized(escrowTx, poster, [instruction], {});
+  const event = Buffer.concat([
+    createHash('sha256').update('event:JobCreated').digest().subarray(0, 8),
+    pda.toBuffer(), poster.toBuffer(), Buffer.alloc(10), jobSeed,
+  ]);
+  event.writeBigUInt64LE(BigInt(job.budget_lamports), 72);
+  const recordFee = fee => {
+    event.writeUInt16LE(fee, 80);
+    chain.get(escrowTx).meta.logMessages = ['Program data: ' + event.toString('base64')];
+  };
+  const verifyFunding = () => verifyEscrow(rpc, job, escrowTx, 'initialize_job');
+  recordFee(2500);
+  assert.equal((await verifyFunding()).fee_bps, 2500);
+  recordFee(2501);
+  await assert.rejects(verifyFunding(), /exceeds 25%/);
+  recordFee(5001);
+  await assert.rejects(market.resolveDispute(id, 'pay_worker', '', 'admin', sig), /Invalid escrow fee/);
+  recordFee(5000);
+  const result = await market.resolveDispute(id, 'pay_worker', '', 'admin', sig);
+  assert.equal(result.fee_lamports, 1_000_000);
+  assert.equal(result.payout_lamports, 1_000_000);
+});
+
+test('dispute proofs require the config PDA for new instructions and accept finalized legacy disputes', async () => {
+  const id = randomUUID();
+  const { instruction, jobEscrow } = await sol.buildDisputeJobInstruction({ poster, jobId: id });
+  const job = { id, escrow_pda: jobEscrow.toBase58(), poster_wallet: poster.toBase58(), solana_cluster: 'localnet' };
+  const sig = signature();
+  const verify = () => verifyEscrow(rpc, job, sig, 'dispute_job');
+  finalized(sig, poster, [instruction], {});
+  assert.equal((await verify()).action, 'dispute_job');
+  instruction.keys[2].pubkey = treasury;
+  finalized(sig, poster, [instruction], {});
+  await assert.rejects(verify(), /do not match/);
+  instruction.keys.pop();
+  finalized(sig, poster, [instruction], {});
+  assert.equal((await verify()).action, 'dispute_job');
+});
+
+test('proofs ignore a network fee and wallet safety checks but reject any other instruction', async () => {
+  const id = randomUUID();
+  const { instruction, jobEscrow } = await sol.buildDisputeJobInstruction({ poster, jobId: id });
+  const job = { id, escrow_pda: jobEscrow.toBase58(), poster_wallet: poster.toBase58(), solana_cluster: 'localnet' };
+  const sig = signature();
+  const verify = () => verifyEscrow(rpc, job, sig, 'dispute_job');
+  const other = programId => new TransactionInstruction({ programId, keys: [], data: Buffer.from([7]) });
+  const wallet = [
+    ComputeBudgetProgram.setComputeUnitPrice({ microLamports: 50_000 }), instruction,
+    other(new PublicKey('L2TExMFKdjpN9kozasaurPirfHy9P8sbXoAN1qA3S95')),
+  ];
+  finalized(sig, poster, wallet, {});
+  assert.equal((await verify()).action, 'dispute_job');
+  for (const extra of [
+    instruction, other(PublicKey.unique()),
+    SystemProgram.transfer({ fromPubkey: poster, toPubkey: worker, lamports: 1 }),
+  ]) {
+    finalized(sig, poster, [...wallet, extra], {});
+    await assert.rejects(verify(), /single escrow instruction/);
+  }
+});
+
+test('full rulings from split instructions require the matching final outcome', async () => {
+  for (const shareBps of [0, 10000]) {
+    const { id, sig, ref } = await disputed(shareBps > 0, { shareBps });
+    const outcome = shareBps ? 'pay_worker' : 'refund_poster';
+    await assert.rejects(market.resolveDispute(id, 'split', '', 'admin', sig), /decision/);
+    const result = await market.resolveDispute(id, outcome, '', 'admin', sig);
+    assert.equal(result.resolution.worker_share_bps, shareBps);
+    assert.equal(result.payout_lamports, shareBps ? 1_800_000 : 0);
+    assert.equal(result.fee_lamports, shareBps ? 200_000 : 0);
+    assert.equal((await ref.get()).get('resolution.outcome'), outcome);
+    assert.equal((await db.collection('escrow_txs').doc(sig).get()).get('action'), 'resolve_dispute_split');
+  }
+});
 
 test('dispute requires finalized matching instruction, outcome and balances before any ledger write', async () => {
   const { id, sig, ref, pda, previous } = await disputed(true);
@@ -159,8 +307,10 @@ test('split ruling and expired dispute settle only from matching finalized proof
   pay({ [split.pda]: -2_800_000, [poster]: 1_600_000, [worker]: 1_080_000, [treasury]: 120_000 });
   await assert.rejects(market.resolveDispute(split.id, 'pay_worker', '', 'admin', split.sig), /next finalized/);
   assert.equal((await split.ref.get()).get('status'), 'disputed');
-  await market.resolveDispute(split.id, 'split', '', 'admin', split.sig);
+  const result = await market.resolveDispute(split.id, 'split', '', 'admin', split.sig);
   const settled = (await split.ref.get()).data();
+  assert.equal(result.resolution.worker_share_bps, 6000);
+  assert.deepEqual(settled.resolution, result.resolution);
   assert.equal(settled.status, 'completed');
   assert.equal(settled.completed_by, 'admin_split');
   assert.equal(settled.payout_lamports, 1_080_000);
@@ -176,8 +326,25 @@ test('split ruling and expired dispute settle only from matching finalized proof
   await market.reconcileEscrows(100);
   const expired = (await stale.ref.get()).data();
   assert.equal(expired.status, 'refunded');
+  assert.equal(expired.payout_lamports, 0);
+  assert.equal(expired.fee_lamports, 0);
+  assert.equal(market.publicJob({ ...expired, payout_lamports: 1_800_000 }).worker_gets_sol, 0);
   assert.equal(expired.resolution.by, 'deadline');
   assert.equal((await db.collection('ledger_entries').where('job_id', '==', stale.id).get()).size, 1);
+});
+
+test('confirmed escrow cancellation clears the estimated worker payout', async () => {
+  const { id, ref, sig, pda, previous } = await disputed(false);
+  await ref.update({
+    status: 'open', dispute_tx: null, escrow_tx: previous, payout_lamports: 1_800_000,
+  });
+  const { instruction } = await sol.buildCancelJobInstruction({ poster, jobId: id });
+  finalized(sig, poster, [instruction], { [pda]: -2_800_000, [poster]: 2_800_000 }, pda.toBase58());
+  const result = await market.cancelJob({ kind: 'user', uid: 'poster-' + id }, id, { refund_tx: sig });
+  assert.equal(result.status, 'cancelled');
+  assert.equal(result.payout_lamports, 0);
+  assert.equal(result.worker_gets_sol, 0);
+  assert.equal((await ref.get()).get('fee_lamports'), 0);
 });
 
 test('refund and unattended release reconcile once, with rent returned to the poster', async () => {

@@ -4,11 +4,15 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import {
-  ComputeBudgetProgram, Connection, PublicKey, TransactionInstruction, TransactionMessage,
+  ComputeBudgetProgram, PublicKey, SystemProgram, TransactionInstruction, TransactionMessage,
   VersionedTransaction,
 } from '@solana/web3.js';
+import { operatorConnection } from './operator-rpc.mjs';
 
 const read = file => readFileSync(new URL('../target/' + file, import.meta.url));
+const args = process.argv.slice(2);
+assert(!args.length || (args.length === 2 && args[0] === '--payer'), 'Usage: mainnet-check.mjs [--payer PUBLIC_ADDRESS]');
+const payer = args.length ? new PublicKey(args[1]) : null;
 const binary = read('deploy/agent_garden_escrow.so');
 const idl = JSON.parse(read('idl/agent_garden_escrow.json'));
 assert.equal(binary.subarray(0, 7).toString('hex'), '7f454c46020101', 'Expected a little-endian ELF64 image');
@@ -16,19 +20,31 @@ assert.equal(binary.readUInt16LE(18), 247, 'Expected EM_BPF');
 assert.equal(binary.readUInt32LE(48), 3, 'Requires sBPFv3');
 assert(idl.instructions.find(ix => ix.name === 'initialize_platform')?.accounts.some(account => account.name === 'program_data'),
   'Stale escrow IDL, rebuild before checking mainnet');
+assert(idl.instructions.find(ix => ix.name === 'dispute_job')?.accounts[2]?.name === 'config' &&
+  idl.instructions.some(ix => ix.name === 'expire_dispute'), 'Rebuild the escrow with v2 deadlines first');
 
 const program = new PublicKey(idl.address);
 const loader = new PublicKey('BPFLoaderUpgradeab1e11111111111111111111111');
 const [programData] = PublicKey.findProgramAddressSync([program.toBuffer()], loader);
 const [config] = PublicKey.findProgramAddressSync([Buffer.from('config')], program);
+if (payer) {
+  assert(PublicKey.isOnCurve(payer.toBytes()) && !payer.equals(SystemProgram.programId) && !payer.equals(program),
+    'Expected the deployment wallet public address');
+}
 const enableV3 = new PublicKey('5cC3foj77CWun58pC51ebHFUWavHWKarWyR5UUik7dnC');
 const disableLegacy = new PublicKey('B8JJXCy5amZyWG9r7EnUYLwzXSXTxG7GZ1qZ1qggo83g');
-const rpc = new Connection('https://api.mainnet-beta.solana.com', 'finalized');
+const rpc = operatorConnection(process.env.SOLANA_RPC_URL || 'https://api.mainnet-beta.solana.com',
+  'mainnet-beta', { commitment: 'finalized' });
 assert.equal(await rpc.getGenesisHash(), '5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d');
 const { context, value } = await rpc.getMultipleAccountsInfoAndContext(
-  [program, programData, config, enableV3, disableLegacy]);
+  [program, programData, config, enableV3, disableLegacy, ...(payer ? [payer] : [])]);
 assert(value.slice(0, 3).every(account => account === null), 'Initial deployment assumptions no longer hold');
-const slots = value.slice(3).map(account => {
+const payerInfo = value[5];
+assert(!payerInfo || (payerInfo.owner.equals(SystemProgram.programId) && !payerInfo.executable && payerInfo.data.length === 0),
+  'Expected a plain System Program wallet for deployment');
+const payerBalance = payerInfo?.lamports ?? 0;
+assert(Number.isSafeInteger(payerBalance) && payerBalance >= 0, 'Invalid wallet balance');
+const slots = value.slice(3, 5).map(account => {
   assert(account && account.owner.toBase58() === 'Feature111111111111111111111111111111111111');
   assert.equal(account.data[0], 1, 'Feature pending. Review mainnet settings.');
   const slot = Number(account.data.readBigUInt64LE(1));
@@ -87,10 +103,13 @@ const preflightFees = 2 * await fee(1_400_000, true) + writes * await fee(1_400_
 const locked = rent.programData + rent.program + rent.config;
 const total = locked + deployFees + setupFee;
 const cliCheck = rent.programData + preflightFees;
+const estimatedStartingBalance = Math.max(cliCheck, total + rent.payer);
 console.log(JSON.stringify({
+  checkedAt: new Date().toISOString(),
+  ...(payer && { payer: payer.toBase58() }),
   mainnetSlot: context.slot, v3Activation: slots[0], legacyBlocked: slots[1],
   program: program.toBase58(), initialDeployment: true, format: 'sBPFv3', bytes: binary.length,
   sha256: createHash('sha256').update(binary).digest('hex'), chunkSize, writes,
-  lamports: { rent, locked, deployFees, setupFee, total, cliCheck,
-    estimatedStartingBalance: Math.max(cliCheck, total + rent.payer) },
+  lamports: { rent, locked, deployFees, setupFee, total, cliCheck, estimatedStartingBalance,
+    ...(payer && { payerBalance, shortfall: Math.max(0, estimatedStartingBalance - payerBalance) }) },
 }, null, 2));

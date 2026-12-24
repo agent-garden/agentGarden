@@ -33,6 +33,9 @@ pub mod agent_garden_escrow {
     ) -> Result<()> {
         require!(fee_bps <= MAX_FEE_BPS, EscrowError::FeeTooHigh);
         require!(review_window_secs >= MIN_DEADLINE_SECS, EscrowError::InvalidReviewWindow);
+        validate_platform_keys(
+            ctx.accounts.authority.key(), ctx.accounts.treasury.key(), attestor, ctx.accounts.config.key(),
+        )?;
 
         let config = &mut ctx.accounts.config;
         config.authority = ctx.accounts.authority.key();
@@ -64,6 +67,8 @@ pub mod agent_garden_escrow {
             require!(data[..8] == *PlatformConfig::DISCRIMINATOR, EscrowError::InvalidConfigMigration);
             let stored_authority = Pubkey::try_from(&data[8..40]).map_err(|_| EscrowError::InvalidConfigMigration)?;
             require_keys_eq!(stored_authority, ctx.accounts.authority.key(), EscrowError::InvalidConfigMigration);
+            let treasury = Pubkey::try_from(&data[40..72]).map_err(|_| EscrowError::InvalidConfigMigration)?;
+            validate_platform_keys(stored_authority, treasury, attestor, config_info.key())?;
         }
 
         let rent = Rent::get()?.minimum_balance(PlatformConfig::LEN);
@@ -88,7 +93,7 @@ pub mod agent_garden_escrow {
         Ok(())
     }
 
-    /// Updates fee rate, treasury wallet, or platform authority.
+    /// For an authority change, pass the incoming signer as the first remaining account.
     pub fn update_platform(
         ctx: Context<UpdatePlatform>,
         new_fee_bps: Option<u16>,
@@ -106,6 +111,12 @@ pub mod agent_garden_escrow {
             config.treasury = treasury;
         }
         if let Some(authority) = new_authority {
+            if authority != config.authority {
+                require!(
+                    ctx.remaining_accounts.first().is_some_and(|next| next.is_signer && next.key() == authority),
+                    EscrowError::MissingNewAuthoritySignature
+                );
+            }
             config.authority = authority;
         }
         if let Some(attestor) = new_attestor {
@@ -114,6 +125,7 @@ pub mod agent_garden_escrow {
         if let Some(cap) = new_max_budget_lamports {
             config.max_budget_lamports = cap;
         }
+        validate_platform_keys(config.authority, config.treasury, config.attestor, config.key())?;
 
         emit!(PlatformUpdated {
             authority: config.authority,
@@ -133,6 +145,13 @@ pub mod agent_garden_escrow {
         direct_worker: Option<Pubkey>,
     ) -> Result<()> {
         require!(amount_lamports >= MIN_BUDGET_LAMPORTS, EscrowError::BudgetTooLow);
+        // A pre-v2 config can retain a higher fee. Require the admin to lower it
+        // before new funding, while honoring all existing jobs' original terms.
+        require!(ctx.accounts.config.fee_bps <= MAX_FEE_BPS, EscrowError::FeeTooHigh);
+        if let Some(worker) = direct_worker {
+            require!(worker != ctx.accounts.poster.key(), EscrowError::SelfHireNotAllowed);
+            require!(worker != Pubkey::default(), EscrowError::DirectHireMismatch);
+        }
         let cap = ctx.accounts.config.max_budget_lamports;
         require!(cap == 0 || amount_lamports <= cap, EscrowError::BudgetTooHigh);
         require!(
@@ -191,7 +210,7 @@ pub mod agent_garden_escrow {
         require!(worker_key != job.poster, EscrowError::SelfHireNotAllowed);
 
         let claimable = job.status == JobStatus::Open
-            || (job.status == JobStatus::Claimed && now > job.claimed_at + job.deadline_secs);
+            || (job.status == JobStatus::Claimed && now > deadline(job.claimed_at, job.deadline_secs)?);
         require!(claimable, EscrowError::InvalidStatus);
 
         if job.is_direct_hire {
@@ -218,7 +237,7 @@ pub mod agent_garden_escrow {
         require!(job.status == JobStatus::Claimed, EscrowError::InvalidStatus);
 
         let is_worker = ctx.accounts.caller.key() == job.worker;
-        let expired = now > job.claimed_at + job.deadline_secs;
+        let expired = now > deadline(job.claimed_at, job.deadline_secs)?;
         require!(is_worker || expired, EscrowError::ClaimNotExpired);
 
         job.status = JobStatus::Open;
@@ -242,7 +261,7 @@ pub mod agent_garden_escrow {
 
         require!(job.status == JobStatus::Claimed, EscrowError::InvalidStatus);
         require!(ctx.accounts.worker.key() == job.worker, EscrowError::UnauthorizedWorker);
-        require!(now <= job.claimed_at + job.deadline_secs, EscrowError::ClaimExpired);
+        require!(now <= deadline(job.claimed_at, job.deadline_secs)?, EscrowError::ClaimExpired);
 
         job.deliverable_hash = deliverable_hash;
         job.submitted_at = now;
@@ -266,6 +285,7 @@ pub mod agent_garden_escrow {
 
         require!(job.status == JobStatus::Submitted, EscrowError::InvalidStatus);
         require!(ctx.accounts.poster.key() == job.poster, EscrowError::UnauthorizedPoster);
+        require!(now < deadline(job.submitted_at, config.review_window_secs)?, EscrowError::ReviewWindowClosed);
         require!(job.revisions < config.max_revisions, EscrowError::MaxRevisionsReached);
 
         job.revisions = job.revisions.checked_add(1).ok_or(EscrowError::MathOverflow)?;
@@ -290,7 +310,7 @@ pub mod agent_garden_escrow {
 
         require!(job.status == JobStatus::Submitted, EscrowError::InvalidStatus);
 
-        let auto_eligible = now >= job.submitted_at + config.review_window_secs;
+        let auto_eligible = now >= deadline(job.submitted_at, config.review_window_secs)?;
         require!(
             ctx.accounts.poster.is_signer || auto_eligible,
             EscrowError::ReviewWindowActive
@@ -335,14 +355,19 @@ pub mod agent_garden_escrow {
 
     /// Poster flags a submitted job as Disputed for admin/arbiter resolution.
     pub fn dispute_job(ctx: Context<DisputeJob>) -> Result<()> {
+        let now = Clock::get()?.unix_timestamp;
         let job = &mut ctx.accounts.job_escrow;
         require!(job.status == JobStatus::Submitted, EscrowError::InvalidStatus);
         require!(ctx.accounts.poster.key() == job.poster, EscrowError::UnauthorizedPoster);
+        require!(
+            now < deadline(job.submitted_at, ctx.accounts.config.review_window_secs)?,
+            EscrowError::ReviewWindowClosed
+        );
 
         job.status = JobStatus::Disputed;
         // While disputed, `claimed_at` records when the dispute opened (the claim
         // timer no longer applies), which starts the DISPUTE_TIMEOUT_SECS clock.
-        job.claimed_at = Clock::get()?.unix_timestamp;
+        job.claimed_at = now;
 
         emit!(JobDisputed {
             escrow: job.key(),
@@ -356,7 +381,7 @@ pub mod agent_garden_escrow {
     /// Platform authority resolves a disputed job either in favor of worker or poster.
     pub fn resolve_dispute(ctx: Context<ResolveDispute>, pay_worker: bool) -> Result<()> {
         let job = &ctx.accounts.job_escrow;
-        require!(job.status == JobStatus::Disputed, EscrowError::InvalidStatus);
+        require_open_dispute(job)?;
 
         let mut payout = 0u64;
         let mut fee = 0u64;
@@ -390,7 +415,7 @@ pub mod agent_garden_escrow {
     /// and the poster gets everything else back, including rent.
     pub fn resolve_dispute_split(ctx: Context<ResolveDispute>, worker_share_bps: u16) -> Result<()> {
         let job = &ctx.accounts.job_escrow;
-        require!(job.status == JobStatus::Disputed, EscrowError::InvalidStatus);
+        require_open_dispute(job)?;
         require!(worker_share_bps <= FULL_SHARE_BPS, EscrowError::InvalidShare);
 
         let worker_gross = ((job.amount_lamports as u128)
@@ -426,11 +451,7 @@ pub mod agent_garden_escrow {
         let now = Clock::get()?.unix_timestamp;
         let job = &ctx.accounts.job_escrow;
         require!(job.status == JobStatus::Disputed, EscrowError::InvalidStatus);
-        let deadline = job
-            .claimed_at
-            .checked_add(DISPUTE_TIMEOUT_SECS)
-            .ok_or(EscrowError::MathOverflow)?;
-        require!(now >= deadline, EscrowError::DisputeWindowActive);
+        require!(now >= deadline(job.claimed_at, DISPUTE_TIMEOUT_SECS)?, EscrowError::DisputeWindowActive);
 
         emit!(DisputeExpired {
             escrow: job.key(),
@@ -441,6 +462,28 @@ pub mod agent_garden_escrow {
         // `close = poster` returns all lamports (escrow + rent) to the poster.
         Ok(())
     }
+}
+
+fn deadline(start: i64, duration: i64) -> Result<i64> {
+    start.checked_add(duration).ok_or_else(|| error!(EscrowError::MathOverflow))
+}
+
+fn require_open_dispute(job: &JobEscrow) -> Result<()> {
+    require!(job.status == JobStatus::Disputed, EscrowError::InvalidStatus);
+    require!(
+        Clock::get()?.unix_timestamp < deadline(job.claimed_at, DISPUTE_TIMEOUT_SECS)?,
+        EscrowError::DisputeWindowClosed
+    );
+    Ok(())
+}
+
+fn validate_platform_keys(authority: Pubkey, treasury: Pubkey, attestor: Pubkey, config: Pubkey) -> Result<()> {
+    // The server's online co-signer must never double as the administrator or fee wallet.
+    for key in [authority, treasury, attestor] {
+        require!(key != Pubkey::default() && key != crate::ID && key != config, EscrowError::InvalidPlatformKeys);
+    }
+    require!(attestor != authority && attestor != treasury, EscrowError::InvalidPlatformKeys);
+    Ok(())
 }
 
 fn split_amount(amount: u64, fee_bps: u16) -> Result<(u64, u64)> {
@@ -645,6 +688,8 @@ pub struct DisputeJob<'info> {
     )]
     pub job_escrow: Account<'info, JobEscrow>,
     pub poster: Signer<'info>,
+    #[account(seeds = [b"config"], bump = config.bump)]
+    pub config: Account<'info, PlatformConfig>,
 }
 
 #[derive(Accounts)]

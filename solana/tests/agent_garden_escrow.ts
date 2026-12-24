@@ -2,6 +2,9 @@ import * as anchor from "@coral-xyz/anchor";
 import { Program } from "@coral-xyz/anchor";
 import { Keypair, LAMPORTS_PER_SOL, PublicKey, SystemProgram, Transaction } from "@solana/web3.js";
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { rejects } from "node:assert/strict";
 import { expect } from "chai";
 
 describe("agent_garden_escrow", () => {
@@ -227,9 +230,38 @@ describe("agent_garden_escrow", () => {
       .accounts({ jobEscrow: pda, worker: worker.publicKey })
       .signers([worker])
       .rpc();
-    await program.methods.disputeJob().accounts({ jobEscrow: pda, poster: poster.publicKey }).signers([poster]).rpc();
+    await program.methods.disputeJob().accounts({ jobEscrow: pda, poster: poster.publicKey, config: configPda }).signers([poster]).rpc();
     return pda;
   }
+
+  it("pauses new funding, resolves an existing dispute and safely resumes", async () => {
+    const openDispute = await disputedJob("pause-existing", 0.1);
+    const seed = createHash("sha256").update("pause-new").digest();
+    const [jobEscrow] = PublicKey.findProgramAddressSync(
+      [Buffer.from("job"), poster.publicKey.toBuffer(), seed], program.programId);
+    const accounts = { jobEscrow, poster: poster.publicKey };
+    const admin = { config: configPda, authority: authority.publicKey };
+    const cap = (limit: anchor.BN) => program.methods.updatePlatform(null, null, null, null, limit)
+      .accounts(admin).rpc();
+    const fund = () => program.methods.initializeJob(Array.from(seed), new anchor.BN(100_000_000), new anchor.BN(3600), null)
+      .accounts({ ...accounts, config: configPda, systemProgram: SystemProgram.programId }).signers([poster]).rpc();
+    await cap(new anchor.BN(1));
+    try {
+      await rejects(fund(), /BudgetTooHigh/);
+      expect(await provider.connection.getAccountInfo(jobEscrow)).to.equal(null);
+      const before = await provider.connection.getBalance(poster.publicKey);
+      const locked = await provider.connection.getBalance(openDispute);
+      await program.methods.resolveDispute(false).accounts({ ...admin, jobEscrow: openDispute,
+        poster: poster.publicKey, worker: worker.publicKey, treasury: treasury.publicKey }).rpc();
+      expect(await provider.connection.getBalance(poster.publicKey) - before).to.equal(locked);
+      expect(await provider.connection.getAccountInfo(openDispute)).to.equal(null);
+    } finally {
+      await cap(CAP);
+    }
+    await fund();
+    await program.methods.cancelJob().accounts(accounts).signers([poster]).rpc();
+    expect(await provider.connection.getAccountInfo(jobEscrow)).to.equal(null);
+  });
 
   it("splits a dispute 60/40, taking the fee only on the worker's part", async () => {
     const pda = await disputedJob("test-job-split", 1);
@@ -310,4 +342,103 @@ describe("agent_garden_escrow", () => {
       .accounts({ config: configPda, authority: authority.publicKey })
       .rpc();
   });
+
+  it("honors the funded fee after a change and returns all remaining funds when refunded", async () => {
+    const roles = { config: configPda, poster: poster.publicKey, worker: worker.publicKey,
+      treasury: treasury.publicKey, authority: authority.publicKey };
+    const paid = await disputedJob("fee-snapshot", 0.1);
+    const setFee = (bps: number) => program.methods.updatePlatform(bps, null, null, null, null)
+      .accounts({ config: configPda, authority: authority.publicKey }).rpc();
+    await setFee(2500);
+    try {
+      const before = await provider.connection.getBalance(treasury.publicKey);
+      await program.methods.resolveDispute(true).accounts({ ...roles, jobEscrow: paid }).rpc();
+      expect(await provider.connection.getBalance(treasury.publicKey) - before).to.equal(15_000_000);
+      const refund = await disputedJob("refund-all", 0.1);
+      const locked = await provider.connection.getBalance(refund);
+      const balance = await provider.connection.getBalance(poster.publicKey);
+      await program.methods.resolveDispute(false).accounts({ ...roles, jobEscrow: refund }).rpc();
+      expect(await provider.connection.getBalance(poster.publicKey) - balance).to.equal(locked);
+      expect(await provider.connection.getAccountInfo(refund)).to.equal(null);
+    } finally {
+      await setFee(1500);
+    }
+  });
+
+  it("requires consent from the actual incoming admin and keeps the server signer separate", async () => {
+    const change = (incoming: PublicKey) => program.methods.updatePlatform(null, null, incoming, null, null)
+      .accounts({ config: configPda, authority: authority.publicKey });
+    const signer = (pubkey: PublicKey) => ({ pubkey, isSigner: true, isWritable: false });
+    await rejects(change(stranger.publicKey).rpc(), /MissingNewAuthoritySignature/);
+    await rejects(change(stranger.publicKey).remainingAccounts([signer(worker.publicKey)])
+      .signers([worker]).rpc(), /MissingNewAuthoritySignature/);
+    await rejects(change(attestor.publicKey).remainingAccounts([signer(attestor.publicKey)])
+      .signers([attestor]).rpc(), /InvalidPlatformKeys/);
+    await rejects(program.methods.updatePlatform(null, PublicKey.default, null, null, null)
+      .accounts({ config: configPda, authority: authority.publicKey }).rpc(), /InvalidPlatformKeys/);
+    await change(stranger.publicKey).remainingAccounts([signer(stranger.publicKey)]).signers([stranger]).rpc();
+    expect((await program.account.platformConfig.fetch(configPda)).authority.equals(stranger.publicKey)).to.equal(true);
+    await program.methods.updatePlatform(null, null, authority.publicKey, null, null)
+      .accounts({ config: configPda, authority: stranger.publicKey })
+      .remainingAccounts([signer(authority.publicKey)]).signers([stranger]).rpc();
+    expect((await program.account.platformConfig.fetch(configPda)).authority.equals(authority.publicKey)).to.equal(true);
+  });
+
+  it("rejects unusable direct hires before locking funds", async () => {
+    const seed = createHash("sha256").update("direct").digest();
+    const [jobEscrow] = PublicKey.findProgramAddressSync([Buffer.from("job"), poster.publicKey.toBuffer(), seed], program.programId);
+    for (const direct of [poster.publicKey, PublicKey.default]) {
+      await rejects(program.methods.initializeJob(Array.from(seed), new anchor.BN(2_000_000), new anchor.BN(3600), direct)
+        .accounts({ config: configPda, jobEscrow, poster: poster.publicKey, systemProgram: SystemProgram.programId })
+        .signers([poster]).rpc(), direct.equals(poster.publicKey) ? /SelfHireNotAllowed/ : /DirectHireMismatch/);
+      expect(await provider.connection.getAccountInfo(jobEscrow)).to.equal(null);
+    }
+  });
+
+  // These fixtures are loaded at genesis only by scripts/test-sbf.sh.
+  if (process.env.LOCAL_FIXTURE_POSTER && process.env.ANCHOR_PROVIDER_URL === "http://127.0.0.1:19127") {
+    const owner = Keypair.fromSecretKey(Uint8Array.from(JSON.parse(readFileSync(process.env.LOCAL_FIXTURE_POSTER, "utf8"))));
+    async function fixture(label: string) {
+      const seed = createHash("sha256").update(label).digest();
+      const [jobEscrow] = PublicKey.findProgramAddressSync([Buffer.from("job"), owner.publicKey.toBuffer(), seed], program.programId);
+      const { worker } = await program.account.jobEscrow.fetch(jobEscrow);
+      return { jobEscrow, poster: owner.publicKey, worker, config: configPda, treasury: treasury.publicKey };
+    }
+
+    it("previews cap, split and handoff locally without sending admin transactions", async () => {
+      const preview = (...args: string[]) => execFileSync(process.execPath, [
+        "scripts/admin.mjs", ...args, "--cluster", "localnet", "--rpc", process.env.ANCHOR_PROVIDER_URL!,
+        "--authority", process.env.ANCHOR_WALLET!, "--program", program.programId.toBase58(),
+      ], { encoding: "utf8" });
+      expect(preview("set-cap", "0.000000001")).to.include("Dry run");
+      expect(preview("handoff", process.env.LOCAL_FIXTURE_POSTER!)).to.include("must co-sign");
+      expect(preview("split-dispute", "test-job-expire", "0.29", "--poster", poster.publicKey.toBase58()))
+        .to.include("0.29% minus");
+      expect(preview("expire-dispute", "late-dispute", "--poster", owner.publicKey.toBase58()))
+        .to.include("refund all");
+    });
+
+    it("after review expires, rejects late revisions and disputes and pays without a poster signature", async () => {
+      const accounts = await fixture("late-review");
+      await rejects(program.methods.requestRevision().accounts(accounts).signers([owner]).rpc(), /ReviewWindowClosed/);
+      await rejects(program.methods.disputeJob().accounts(accounts).signers([owner]).rpc(), /ReviewWindowClosed/);
+      const balances = () => Promise.all([accounts.poster, accounts.worker, accounts.treasury]
+        .map(key => provider.connection.getBalance(key)));
+      const before = await balances();
+      await program.methods.acceptAndRelease().accounts(accounts).rpc();
+      expect((await balances()).map((v, i) => v - before[i])).to.deep.equal([3_000_000, 85_000_000, 15_000_000]);
+      expect(await provider.connection.getAccountInfo(accounts.jobEscrow)).to.equal(null);
+    });
+
+    it("after 14 days, bars both late rulings and lets anyone return every lamport to the poster", async () => {
+      const accounts = { ...await fixture("late-dispute"), authority: authority.publicKey };
+      await rejects(program.methods.resolveDispute(true).accounts(accounts).rpc(), /DisputeWindowClosed/);
+      await rejects(program.methods.resolveDisputeSplit(6000).accounts(accounts).rpc(), /DisputeWindowClosed/);
+      const before = await provider.connection.getBalance(accounts.poster);
+      await program.methods.expireDispute()
+        .accounts({ jobEscrow: accounts.jobEscrow, poster: accounts.poster, caller: stranger.publicKey }).signers([stranger]).rpc();
+      expect(await provider.connection.getBalance(accounts.poster) - before).to.equal(103_000_000);
+      expect(await provider.connection.getAccountInfo(accounts.jobEscrow)).to.equal(null);
+    });
+  }
 });

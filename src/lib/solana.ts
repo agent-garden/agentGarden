@@ -1,5 +1,7 @@
 import {
   clusterApiUrl,
+  ComputeBudgetProgram,
+  type Connection,
   Keypair,
   LAMPORTS_PER_SOL,
   PublicKey,
@@ -27,6 +29,14 @@ export const MIN_PAYOUT_LAMPORTS = 10_000_000; // 0.01 SOL
 export const MIN_TOPUP_LAMPORTS = 10_000_000; // 0.01 SOL
 export const MAX_TOPUP_LAMPORTS = 500 * LAMPORTS_PER_SOL; // 500 SOL
 export const DEFAULT_FEE_BPS = 1500; // 15%
+export const MAX_FEE_BPS = 2_500;
+// Pre-v2 jobs keep their funded rate until settlement, even after an upgrade.
+export const LEGACY_MAX_FEE_BPS = 5_000;
+
+export function getPlatformFeeBps() {
+  const bps = Number(process.env.PLATFORM_FEE_BPS ?? DEFAULT_FEE_BPS);
+  return Number.isFinite(bps) ? Math.min(MAX_FEE_BPS, Math.max(0, Math.round(bps))) : DEFAULT_FEE_BPS;
+}
 
 export const DEFAULT_PROGRAM_ID_STR = 'AGarDN1111111111111111111111111111111111111';
 
@@ -67,6 +77,40 @@ export function isSmartContractConfigured(): boolean {
 
 export function getTreasuryAddress(): string {
   return process.env.NEXT_PUBLIC_SOLANA_TREASURY || '';
+}
+
+/**
+ * Wallets may add these before signing: a network fee, and Phantom's Lighthouse checks
+ * (https://docs.phantom.com/developer-powertools/lighthouse). Neither can call the escrow
+ * or pay anyone, so signing and payment proofs ignore them. Never add a program that could.
+ */
+const WALLET_PROGRAMS = [
+  ComputeBudgetProgram.programId.toBase58(),
+  'L2TExMFKdjpN9kozasaurPirfHy9P8sbXoAN1qA3S95',
+];
+
+export function isWalletAddition(program: string): boolean {
+  return WALLET_PROGRAMS.includes(program);
+}
+
+/** Read the finalized Anchor PlatformConfig. Reject missing, legacy or unrelated accounts. */
+export async function readEscrowPlatform(connection: Connection) {
+  const program = getEscrowProgramId();
+  const [config] = derivePlatformConfigPda(program);
+  const account = await connection.getAccountInfo(config, 'finalized');
+  const discriminator = [160, 78, 128, 0, 248, 83, 230, 160];
+  if (!account?.owner.equals(program) || account.executable || account.data.length !== 124 ||
+      !discriminator.every((byte, i) => account.data[i] === byte)) {
+    throw new Error('Cannot verify the escrow platform settings.');
+  }
+  const data = account.data;
+  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  return {
+    treasury: new PublicKey(data.subarray(40, 72)),
+    feeBps: view.getUint16(72, true),
+    attestor: new PublicKey(data.subarray(84, 116)),
+    cap: view.getBigUint64(116, true),
+  };
 }
 
 export function isValidSolanaAddress(addr: string): boolean {
@@ -418,6 +462,7 @@ export async function buildDisputeJobInstruction(opts: {
   const programId = opts.programId || getEscrowProgramId();
   const jobSeed = await jobIdToSeed(opts.jobId);
   const [jobEscrow] = deriveJobEscrowPda(opts.poster, jobSeed, programId);
+  const [config] = derivePlatformConfigPda(programId);
   const disc = await anchorDiscriminator('dispute_job');
 
   const instruction = new TransactionInstruction({
@@ -425,11 +470,12 @@ export async function buildDisputeJobInstruction(opts: {
     keys: [
       { pubkey: jobEscrow, isSigner: false, isWritable: true },
       { pubkey: opts.poster, isSigner: true, isWritable: false },
+      { pubkey: config, isSigner: false, isWritable: false },
     ],
     data: disc as unknown as Buffer,
   });
 
-  return { instruction, jobEscrow };
+  return { instruction, jobEscrow, config };
 }
 
 /** After 14 days without a ruling, anyone may return a disputed escrow to the poster. */
@@ -506,7 +552,7 @@ export function decodeJobEscrowAccount(raw: Uint8Array): DecodedJobEscrow | null
   const is_direct_hire = raw[147] === 1;
   const statusByte = raw[148];
   const status = ONCHAIN_STATUS_MAP[statusByte];
-  if (!status || raw[147] > 1 || !Number.isSafeInteger(amount_lamports) || fee_bps > 5000) return null;
+  if (!status || raw[147] > 1 || !Number.isSafeInteger(amount_lamports) || fee_bps > LEGACY_MAX_FEE_BPS) return null;
   const hashBytes = raw.slice(149, 181);
   const deliverable_hash = Array.from(hashBytes)
     .map((b) => b.toString(16).padStart(2, '0'))
