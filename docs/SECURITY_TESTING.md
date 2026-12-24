@@ -58,3 +58,15 @@ Before enforcing a CSP change in production, check the browser console in a prod
 After rollout, confirm the expanded `Content-Security-Policy` response header is present and repeat the browser checks on production. Record the violated directive and blocked origin when triaging console messages. Omit user data, tokens, query strings, and wallet information.
 
 The policy allows inline script blocks for static Next.js hydration and blocks inline event handlers with `script-src-attr 'none'`. Per-request nonces would require dynamic rendering on the affected pages.
+
+## 6. Firebase App Check monitoring
+
+Run `node --test tests/app-check.test.mjs` for offline coverage of browser startup, origin restrictions and unavailable reCAPTCHA scripts.
+
+Use [monitoring mode](https://firebase.google.com/docs/app-check/monitor-metrics) (`UNENFORCED`) for Firestore and Authentication during rollout. The server setting alone does not attest browsers. The client starts after hydration and waits for reCAPTCHA readiness independently of Firebase startup. Early requests can arrive without a token.
+
+1. Check the organization's [reCAPTCHA assessment pricing](https://cloud.google.com/recaptcha/docs/billing-information) before activating live traffic. Register the active Firebase web app with a [score-based reCAPTCHA Enterprise key](https://firebase.google.com/docs/app-check/web/recaptcha-enterprise-provider) restricted to `agentgarden.org` with domain verification on. Keep local and preview domains off the production key.
+2. Set `NEXT_PUBLIC_FIREBASE_APP_CHECK_SITE_KEY` to the public site key with `BUILD` availability in `apphosting.yaml`. Keep credentials and debug tokens out of the build. Redeploy from Git. Without this setting, the client skips reCAPTCHA.
+3. On desktop and mobile, check for a successful App Check exchange and verified traffic for each service in Firebase. Exercise cold starts, returning sessions, email and Google sign-in, signed-in reads and newsletter signup with test accounts. Check slow and blocked scripts. Record counts and errors without headers, tokens or user details.
+4. Before enforcing either service, confirm legitimate clients can obtain tokens **before** their first protected requests. Resolve unverified traffic and test the startup sequence under enforcement in a test project first. Treat enforcement as a separate change for each service.
+5. To roll back enforcement, restore `UNENFORCED` and verify access. To stop new client assessments, remove the site key from the build, redeploy and check a fresh browser session.

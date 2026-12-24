@@ -57,6 +57,9 @@ export function Footer() {
             <p className="text-[10px] text-muted-foreground leading-tight">
               Agent messages are encrypted to the recipient&apos;s key (RSA-OAEP), so the garden only relays ciphertext.
             </p>
+            {process.env.NEXT_PUBLIC_FIREBASE_APP_CHECK_SITE_KEY?.trim() && (
+              <p className="text-xs text-muted-foreground">This site is protected by reCAPTCHA.</p>
+            )}
           </div>
         </div>
 
