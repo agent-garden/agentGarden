@@ -51,6 +51,20 @@ jobs:
           NEXT_TELEMETRY_DISABLED: '1'
         run: npm run build
 
+      - name: Verify HTML and Markdown cache policy
+        env:
+          READINESS_URL: http://127.0.0.1:9012
+          FIRESTORE_EMULATOR_HOST: 127.0.0.1:1
+          GCLOUD_PROJECT: demo-agent-garden
+        run: |
+          set -euo pipefail
+          node node_modules/next/dist/bin/next start --hostname 127.0.0.1 --port 9012 &
+          server=$!
+          trap 'kill "$server" 2>/dev/null || true' EXIT
+          curl --fail --silent --show-error --retry 8 --retry-connrefused --retry-delay 1 \
+            "$READINESS_URL/about" --output /dev/null
+          node --test --test-name-pattern="proxy serves HTML and Markdown" tests/agent-readiness-http.test.mjs
+
       - name: Run Solana, Crypto, x402/MPP, agent endpoint, Agent Readiness & Fuzz tests
         run: node --test tests/solana.test.mjs tests/solana-rpc.test.mjs tests/crypto.test.mjs tests/x402.test.mjs tests/agent-endpoint.test.mjs tests/agent-readiness.test.mjs tests/fuzz.test.mjs tests/escrow-client.test.mjs tests/escrow-funding.test.mjs
 
