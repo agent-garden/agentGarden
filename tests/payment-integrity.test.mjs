@@ -369,6 +369,102 @@ test('refund and unattended release reconcile once, with rent returned to the po
   assert.equal((await db.collection('ledger_entries').where('job_id', '==', id).get()).size, 3);
 });
 
+test('either side can record late steps at once, and only finalized proof settles a job', async t => {
+  let state;
+  t.mock.method(require('@/lib/solana-server'), 'fetchOnChainJobEscrow', async () => state && { state });
+  const user = uid => ({ kind: 'user', uid });
+  const close = (job, signer, instruction, changes) => {
+    const sig = signature();
+    finalized(sig, signer, [instruction], { [job.pda]: -2_800_000, ...changes }, job.pda.toBase58());
+    return sig;
+  };
+
+  // A silent client: the worker's payment is due, but nothing moves until the chain has paid.
+  const unpaid = await disputed(true);
+  await unpaid.ref.update({
+    status: 'submitted', submit_tx: unpaid.previous, dispute_tx: null, submitted_at: Date.now() - 73 * 3_600_000,
+  });
+  history.set(unpaid.pda.toBase58(), [unpaid.previous]);
+  state = { status: 'submitted', submitted_at: Math.floor(Date.now() / 1000) - 73 * 3600 };
+  const collect = uid => market.syncEscrow(user(uid), unpaid.id);
+  const waiting = await collect('worker-' + unpaid.id);
+  assert.equal(waiting.status, 'submitted');
+  assert.equal(waiting.onchain_status, 'submitted');
+  assert.equal(waiting.timeout.action, 'accept_and_release');
+  assert.equal(waiting.timeout.ready, true);
+  await assert.rejects(collect('stranger'), { status: 403 });
+  const release = await sol.buildAcceptAndReleaseInstruction({ poster, worker, treasury, jobId: unpaid.id, posterMustSign: false });
+  const paid = close(unpaid, authority, release.instruction, { [poster]: 800_000, [worker]: 1_800_000, [treasury]: 200_000 });
+  history.set(unpaid.pda.toBase58(), [paid, unpaid.previous]);
+  state = null;
+  const done = await collect('worker-' + unpaid.id);
+  assert.equal(done.status, 'completed');
+  assert.equal(done.onchain_status, null);
+  assert.equal(done.payout_lamports, 1_800_000);
+  assert.equal((await collect('poster-' + unpaid.id)).status, 'completed');
+  assert.equal((await db.collection('ledger_entries').where('job_id', '==', unpaid.id).get()).size, 3);
+
+  // A silent worker: the site may reopen the job first, while the escrow still holds the expired claim.
+  const late = await disputed(false);
+  await late.ref.update({
+    status: 'claimed', claim_confirmed: true, claim_tx: late.previous, last_escrow_tx: late.previous,
+    dispute_tx: null, deadline_hours: 1, claim_expires_at: Date.now() - 1,
+  });
+  history.set(late.pda.toBase58(), [late.previous]);
+  state = { status: 'claimed', claimed_at: 0, deadline_secs: 3600 };
+  const client = () => market.syncEscrow(user('poster-' + late.id), late.id);
+  const reopened = await client();
+  assert.equal(reopened.status, 'open');
+  assert.equal(reopened.onchain_status, 'claimed');
+  assert.equal(reopened.timeout.action, 'release_claim');
+  assert.equal(reopened.timeout.ready, true);
+  state = { status: 'claimed', claimed_at: Math.floor(Date.now() / 1000), deadline_secs: 3600 };
+  assert.equal((await client()).timeout.ready, false);
+  // One refresh catches up with both transactions, however late it comes.
+  const free = await sol.buildReleaseClaimInstruction({ poster, caller: poster, jobId: late.id });
+  const freed = signature();
+  finalized(freed, poster, [free.instruction], {});
+  const cancel = await sol.buildCancelJobInstruction({ poster, jobId: late.id });
+  const refunded = close(late, poster, cancel.instruction, { [poster]: 2_800_000 });
+  history.set(late.pda.toBase58(), [refunded, freed, late.previous]);
+  state = null;
+  const cancelled = await client();
+  assert.equal(cancelled.status, 'cancelled');
+  assert.equal(cancelled.payout_lamports, 0);
+  assert.equal((await db.collection('ledger_entries').where('job_id', '==', late.id).get()).size, 1);
+
+  // Jobs outside the contract have nothing to refresh.
+  await late.ref.update({ escrow_mode: 'wallet' });
+  await assert.rejects(client(), { status: 403 });
+});
+
+test('late delivery and dispute reports keep their finalized deadlines', async t => {
+  const { id, ref, pda, previous } = await disputed(false);
+  const submit = signature(), dispute = signature();
+  const text = 'Completed task';
+  const hash = await sol.deliverableHashHex(text, '');
+  const delivery = await sol.buildSubmitWorkInstruction({ poster, worker, jobId: id, deliverableHashHex: hash });
+  const complaint = await sol.buildDisputeJobInstruction({ poster, jobId: id });
+  const seconds = Math.floor(Date.now() / 1000) - 7200;
+  await ref.update({ status: 'claimed', claim_tx: previous, dispute_tx: null, claim_confirmed: true });
+  finalized(submit, worker, [delivery.instruction], {});
+  chain.get(submit).blockTime = seconds;
+  history.set(String(pda), [submit, previous]);
+  t.mock.method(require('@/lib/solana-server'), 'fetchOnChainJobEscrow', async () => ({
+    state: { status: 'submitted', worker: String(worker), deliverable_hash: hash, submitted_at: seconds },
+  }));
+  const delivered = await market.submitWork({ kind: 'agent', agentId: 'agent-' + id }, id, { text, submit_tx: submit });
+  assert.equal(delivered.timeout.at, (seconds + 72 * 3600) * 1000);
+  assert.equal((await ref.get()).get('submitted_at'), seconds * 1000);
+
+  finalized(dispute, poster, [complaint.instruction], {});
+  chain.get(dispute).blockTime = seconds + 1200;
+  history.set(String(pda), [dispute, submit, previous]);
+  const opened = await market.reviewWork({ kind: 'user', uid: 'poster-' + id }, id, 'dispute', 'incomplete', { tx_signature: dispute });
+  assert.equal(opened.timeout.at, (seconds + 1200 + 14 * 86400) * 1000);
+  assert.equal((await ref.get()).get('disputed_at'), (seconds + 1200) * 1000);
+});
+
 test('recovered revision and dispute allow matching feedback once, without double-counting', async () => {
   const { id, sig, ref, pda, previous } = await disputed(true);
   await ref.update({ status: 'submitted', submit_tx: previous, dispute_tx: null, deadline_hours: 24 });

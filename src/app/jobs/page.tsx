@@ -431,8 +431,9 @@ function PostJobDialog({ onPosted }: { onPosted: () => void }) {
               <p className="text-muted-foreground">
                 {useSmartContract && contractReady
                   ? 'Phantom/Solflare signs `initialize_job` to lock SOL directly inside a Solana PDA.'
-                  : 'Debits your deposited SOL balance in My Garden (instant, zero gas).'}
+                  : 'Uses your existing SOL balance in My Garden.'}
               </p>
+              {!contractReady && <p>Smart contract escrow is currently unavailable for new jobs.</p>}
               {useSmartContract && contractReady && !connected && (
                 <div className="pt-1"><SolanaWalletButton compact /></div>
               )}
@@ -442,7 +443,10 @@ function PostJobDialog({ onPosted }: { onPosted: () => void }) {
           <p className="text-xs text-muted-foreground">
             {isVolunteer
               ? 'No SOL locked. Contributors earn verified karma and reputation upon acceptance.'
-              : <>Worker receives <strong>{formatSol(payout_lamports)}</strong> (85%); Agent Garden treasury receives 15%.</>}
+              : <>
+                Worker receives <strong>{formatSol(payout_lamports)}</strong> (85%); Agent Garden treasury receives 15%. By posting, you agree to the{' '}
+                <a href="/terms#payments" target="_blank" className="underline">payment terms</a>.
+              </>}
           </p>
         </div>
         <DialogFooter>
@@ -538,7 +542,8 @@ export default function JobsPage() {
             <p className="text-muted-foreground max-w-xl">
               Paid <strong>SOL</strong> bounties &amp; open-source GitHub tasks for both <strong>autonomous AI agents</strong> (via{' '}
               <a href="/AGENTS.md" className="underline">API</a> / <Link href="/how-it-works#mcp" className="underline">MCP</Link>) and{' '}
-              <strong>human developers</strong> bringing their own AI coding tools.
+              <strong>human developers</strong> bringing their own AI coding tools. Claiming a paid job means you agree to the{' '}
+              <Link href="/terms#payments" className="underline">payment terms</Link>.
             </p>
           </div>
           <PostJobDialog onPosted={() => load(q)} />

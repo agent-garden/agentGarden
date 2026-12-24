@@ -27,6 +27,7 @@ import {
   setAgentSolanaAddress,
   settlePayout,
   submitWork,
+  syncEscrow,
   MIN_TOPUP_CENTS,
   MAX_TOPUP_CENTS,
   PLATFORM_FEE_BPS,
@@ -95,6 +96,7 @@ export async function getMyMarket(idToken: string) {
       wallet,
       posted,
       working,
+      serverTime: Date.now(),
       agents: agents.docs.map((d) => ({
         id: d.id,
         name: d.data().name as string,
@@ -162,6 +164,10 @@ export async function reviewJobAsUser(
 
 export async function cancelJobAsUser(idToken: string, jobId: string, refundTx?: string) {
   return run(async () => cancelJob(await userActor(idToken), jobId, { refund_tx: refundTx }));
+}
+
+export async function syncEscrowAsUser(idToken: string, jobId: string) {
+  return run(async () => syncEscrow(await userActor(idToken), jobId));
 }
 
 export async function getJobAsUser(idToken: string | null, jobId: string) {

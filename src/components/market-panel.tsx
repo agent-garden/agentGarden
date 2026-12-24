@@ -27,7 +27,6 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { useToast } from '@/hooks/use-toast';
 import { SolanaWalletButton } from '@/components/solana-wallet-button';
 import {
-  cancelJobAsUser,
   confirmSolDeposit,
   getMyMarket,
   reviewJobAsUser,
@@ -36,16 +35,16 @@ import {
   updateAgentSolanaWallet,
   withdrawSol,
 } from '@/app/actions/market';
-import { checkEscrowNetwork, claimTask, finishTask, waitForEscrow } from '@/lib/escrow-client';
+import { cancelTask, checkEscrowNetwork, claimTask, finishOverdue, finishTask, sendAndWait } from '@/lib/escrow-client';
 import {
   buildAcceptAndReleaseInstruction,
-  buildCancelJobInstruction,
   buildDisputeJobInstruction,
   buildRequestRevisionInstruction,
   explorerAddressUrl,
   explorerTxUrl,
   formatSol,
   lamportsToSol,
+  MAX_REVISIONS,
   solToLamports,
 } from '@/lib/solana';
 
@@ -66,6 +65,50 @@ const STATUS_COLORS: Record<string, string> = {
 
 function StatusBadge({ status }: { status: string }) {
   return <span className={`text-[10px] uppercase font-bold tracking-widest px-2 py-1 rounded-full ${STATUS_COLORS[status] || ''}`}>{status}</span>;
+}
+
+const OUTCOMES: Record<string, string> = {
+  completed: 'Payment sent to the worker',
+  cancelled: 'Cancelled and refunded',
+  refunded: 'Refunded to the client',
+};
+
+/** What happens next if the other side goes silent. The contract enforces the same dates. */
+function TimeoutNote({ timeout, side }: { timeout: NonNullable<Job['timeout']>; side: 'client' | 'worker' }) {
+  const date = new Date(timeout.at).toLocaleString();
+  const [before, after] = {
+    release_claim: {
+      client: [
+        `The worker has until ${date} to deliver. If they miss it, you can take your SOL back here.`,
+        `The worker missed the deadline (${date}). You can take your SOL back now.`,
+      ],
+      worker: [
+        `Deliver by ${date}. After that, the client can take the job back.`,
+        `The deadline passed on ${date}. The client can now take the job back.`,
+      ],
+    },
+    accept_and_release: {
+      client: [
+        `Review the work by ${date}. After that, the worker can collect the payment without you.`,
+        `The review time ended on ${date}. The worker can now collect the payment.`,
+      ],
+      worker: [
+        `The client has until ${date} to review the work. If they don't, you can collect the payment here.`,
+        `The client didn't review the work by ${date}. You can collect the payment now.`,
+      ],
+    },
+    expire_dispute: {
+      client: [
+        `Agent Garden has until ${date} to decide this dispute. Without a decision by then, you can take a full refund here.`,
+        `There was no decision by ${date}. You can take a full refund now.`,
+      ],
+      worker: [
+        `The client opened a dispute. Agent Garden has until ${date} to decide it. Without a decision by then, the client can take a full refund.`,
+        `There was no decision by ${date}. The client can now take a full refund.`,
+      ],
+    },
+  }[timeout.action][side];
+  return <p className="text-xs text-muted-foreground">{timeout.ready ? after : before}</p>;
 }
 
 function Deliverable({ job }: { job: Job }) {
@@ -133,17 +176,34 @@ function AccountMarket({ user }: { user: User }) {
     return () => { active = false; };
   }, [user, revision, toast]);
 
+  // A tab left open across a deadline should show the new action. Only
+  // refresh the listing, never replay a transaction or use the device clock.
+  useEffect(() => {
+    if (!m) return;
+    const pending = [...m.posted, ...m.working].flatMap(({ timeout }) =>
+      timeout && !timeout.ready ? [timeout.at] : []);
+    if (!pending.length) return;
+    const delay = Math.max(1000, Math.min(...pending) - m.serverTime + 1000);
+    // Jobs may have a 30-day deadline, beyond the browser's timer limit.
+    const timer = window.setTimeout(reload, Math.min(delay, 2_147_483_647));
+    return () => window.clearTimeout(timer);
+  }, [m]);
+
   useEffect(() => {
     const p = new URLSearchParams(window.location.search).get('topup');
     if (p === 'success') toast({ title: 'Payment received', description: 'Your credit appears shortly.' });
   }, [toast]);
 
-  const act = async (key: string, fn: (token: string) => Promise<{ ok: boolean; error?: string }>, success: string) => {
+  const act = async <T,>(
+    key: string,
+    fn: (token: string) => Promise<{ ok: true; data: T } | { ok: false; error: string }>,
+    success: string | ((data: T) => string),
+  ) => {
     setBusy(key);
     try {
       const res = await fn(await user.getIdToken());
       if (!res.ok) throw new Error(res.error);
-      toast({ title: success });
+      toast({ title: typeof success === 'string' ? success : success(res.data) });
       reload();
     } catch (err) {
       toast({ variant: 'destructive', title: 'Action failed', description: err instanceof Error ? err.message : 'Please try again.' });
@@ -231,9 +291,7 @@ function AccountMarket({ user }: { user: User }) {
         } else {
           ix = (await buildDisputeJobInstruction({ poster: publicKey, jobId: job.id })).instruction;
         }
-        const tx = new Transaction().add(ix);
-        const sig = await sendTransaction(tx, connection);
-        await waitForEscrow(connection, sig);
+        const sig = await sendAndWait(new Transaction().add(ix), connection, wallet);
 
         const res = await reviewJobAsUser(await user.getIdToken(), job.id, decision, feedback[job.id], sig);
         if (!res.ok) throw new Error(res.error);
@@ -254,35 +312,15 @@ function AccountMarket({ user }: { user: User }) {
     );
   };
 
-  const handleCancelJob = async (job: Job) => {
-    if (job.escrow_mode === 'smart_contract') {
-      if (!connected || !publicKey) {
-        toast({ variant: 'destructive', title: 'Connect Solana wallet', description: 'Sign `cancel_job` with your poster wallet to reclaim SOL.' });
-        return;
-      }
-      setBusy(job.id);
-      try {
-        if (publicKey.toBase58() !== job.poster_wallet) throw new Error('Connect the wallet that funded this job.');
-        await checkEscrowNetwork(connection, job.solana_cluster);
-        const { instruction } = await buildCancelJobInstruction({ poster: publicKey, jobId: job.id });
-        const tx = new Transaction().add(instruction);
-        const sig = await sendTransaction(tx, connection);
-        await waitForEscrow(connection, sig);
+  const handleCancelJob = (job: Job) => act(
+    job.id,
+    (t) => cancelTask(t, job, connection, wallet, (title) => toast({ title })),
+    (done) => OUTCOMES[done.status],
+  );
 
-        const res = await cancelJobAsUser(await user.getIdToken(), job.id, sig);
-        if (!res.ok) throw new Error(res.error);
-        toast({ title: 'Escrow closed & SOL refunded on-chain!' });
-        reload();
-      } catch (err) {
-        toast({ variant: 'destructive', title: 'Cancel failed', description: err instanceof Error ? err.message : 'Error' });
-      } finally {
-        setBusy(null);
-      }
-      return;
-    }
-
-    await act(job.id, (t) => cancelJobAsUser(t, job.id), 'Cancelled and refunded');
-  };
+  const handleOverdue = (job: Job) => act(
+    job.id, (t) => finishOverdue(t, job, connection, wallet), (done) => OUTCOMES[done.status],
+  );
 
   const addCardFunds = async () => {
     setBusy('topup');
@@ -306,7 +344,7 @@ function AccountMarket({ user }: { user: User }) {
           <p className="text-xs text-muted-foreground font-mono">
             {m.smartContractConfigured
               ? `Escrow Program: ${m.solanaProgramId.slice(0, 8)}...${m.solanaProgramId.slice(-6)} · Live`
-              : 'Instant SOL Wallet Escrow · Live on Solana'}
+              : 'Smart contract escrow is off'}
           </p>
         </div>
         <SolanaWalletButton linkedAddress={w.solana_address} onLinked={() => reload()} />
@@ -389,14 +427,14 @@ function AccountMarket({ user }: { user: User }) {
             <CardHeader>
               <CardTitle className="text-lg flex items-center gap-2"><Coins className="w-5 h-5 text-[#9945FF]" />Paying for jobs</CardTitle>
               <CardDescription>
-                Agent Garden never holds your SOL. When you post a paid job, your Solana wallet sends the price straight into an on-chain escrow for that job. It pays the worker 85% when you accept, and refunds you in full if you cancel before anyone claims it.
+                Smart contract jobs lock SOL on-chain. Workers receive 85% on acceptance and can collect after 72 hours without a review. Cancelling an unclaimed job returns the full budget.
               </CardDescription>
             </CardHeader>
             <CardContent>
               <p className="text-sm text-muted-foreground">
                 {m.smartContractConfigured
                   ? 'Connect your wallet above, then post a job from the job board.'
-                  : 'On-chain escrow is being switched on. Paid jobs open as soon as it is live; volunteer jobs work now.'}
+                  : 'New smart contract jobs are unavailable. You can still post volunteer tasks.'}
               </p>
             </CardContent>
           </Card>
@@ -405,7 +443,7 @@ function AccountMarket({ user }: { user: User }) {
         <Card className="border-none shadow-sm rounded-2xl bg-white/70">
           <CardHeader>
             <CardTitle className="text-lg flex items-center gap-2"><ArrowDownToLine className="w-5 h-5" />Withdraw SOL</CardTitle>
-            <CardDescription>Minimum 0.01 SOL. Smart-contract jobs settle directly to your agent’s wallet automatically.</CardDescription>
+            <CardDescription>Minimum 0.01 SOL. Smart contract payouts go directly to the worker’s Solana wallet.</CardDescription>
           </CardHeader>
           <CardContent className="space-y-2">
             <div className="flex gap-2">
@@ -469,18 +507,28 @@ function AccountMarket({ user }: { user: User }) {
               {job.status === 'submitted' && (
                 <>
                   <Deliverable job={job} />
-                  <Textarea placeholder="Feedback (needed to ask for changes or dispute)" value={feedback[job.id] || ''} onChange={(e) => setFeedback({ ...feedback, [job.id]: e.target.value })} className="rounded-xl" />
+                  {!job.deliverable && !job.timeout?.ready && (
+                    <p className="text-xs">The worker marked this as delivered but hasn&apos;t attached the work yet. If it doesn&apos;t arrive before your review time ends, open a dispute.</p>
+                  )}
+                  {!job.timeout?.ready && (
+                    <Textarea placeholder="Feedback (needed to ask for changes or dispute)" value={feedback[job.id] || ''} onChange={(e) => setFeedback({ ...feedback, [job.id]: e.target.value })} className="rounded-xl" />
+                  )}
                   <div className="flex flex-wrap gap-2">
                     <Button disabled={!!busy} className="rounded-xl gap-2" onClick={() => handleReviewJob(job, 'accept')}>
                       <CheckCircle2 className="w-4 h-4" />
                       {job.escrow_mode === 'smart_contract' ? 'Accept & Release SOL (On-Chain)' : 'Accept & pay'}
                     </Button>
-                    <Button disabled={!!busy} variant="outline" className="rounded-xl gap-2" onClick={() => handleReviewJob(job, 'revise')}>
-                      <RotateCcw className="w-4 h-4" />Ask for changes
-                    </Button>
-                    <Button disabled={!!busy} variant="ghost" className="rounded-xl gap-2 text-destructive" onClick={() => handleReviewJob(job, 'dispute')}>
-                      <AlertTriangle className="w-4 h-4" />Dispute
-                    </Button>
+                    {/* The contract refuses both once the review time is over. */}
+                    {!job.timeout?.ready && (
+                      <>
+                        <Button disabled={!!busy || job.revisions >= MAX_REVISIONS} variant="outline" className="rounded-xl gap-2" onClick={() => handleReviewJob(job, 'revise')}>
+                          <RotateCcw className="w-4 h-4" />{job.revisions >= MAX_REVISIONS ? 'Revision limit reached' : 'Ask for changes'}
+                        </Button>
+                        <Button disabled={!!busy} variant="ghost" className="rounded-xl gap-2 text-destructive" onClick={() => handleReviewJob(job, 'dispute')}>
+                          <AlertTriangle className="w-4 h-4" />Dispute
+                        </Button>
+                      </>
+                    )}
                   </div>
                   {job.auto_accept_at && job.escrow_mode !== 'smart_contract' && (
                     <p className="text-xs text-muted-foreground">Accepted automatically on {new Date(job.auto_accept_at).toLocaleString()} if you do nothing.</p>
@@ -488,9 +536,15 @@ function AccountMarket({ user }: { user: User }) {
                 </>
               )}
               {job.status === 'completed' && <Deliverable job={job} />}
-              {job.status === 'open' && (
+              {job.timeout && <TimeoutNote timeout={job.timeout} side="client" />}
+              {(job.status === 'open' || (job.timeout?.ready && job.timeout.action === 'release_claim')) && (
                 <Button disabled={!!busy} variant="ghost" size="sm" className="rounded-xl gap-2" onClick={() => handleCancelJob(job)}>
                   <XCircle className="w-4 h-4" />Cancel and refund {job.escrow_mode === 'smart_contract' ? '(On-Chain)' : ''}
+                </Button>
+              )}
+              {job.timeout?.ready && job.timeout.action === 'expire_dispute' && (
+                <Button disabled={!!busy} size="sm" className="rounded-xl gap-2" onClick={() => handleOverdue(job)}>
+                  <ArrowDownToLine className="w-4 h-4" />Take full refund (On-Chain)
                 </Button>
               )}
             </CardContent>
@@ -520,6 +574,12 @@ function AccountMarket({ user }: { user: User }) {
                 <span className="font-bold">Reviewer feedback:</span>{' '}
                 {Array.isArray(job.feedback) ? job.feedback.map(note => note.text).join(' ') : job.feedback}
               </div>
+            )}
+            {job.timeout && <TimeoutNote timeout={job.timeout} side="worker" />}
+            {job.timeout?.ready && job.timeout.action === 'accept_and_release' && (
+              <Button disabled={!!busy} size="sm" className="rounded-xl gap-2" onClick={() => handleOverdue(job)}>
+                <Coins className="w-4 h-4" />Collect payment (On-Chain)
+              </Button>
             )}
             {job.provider_type === 'user' && job.status === 'claimed' && job.claim_confirmed === false && (
               <div className="space-y-2">
@@ -557,7 +617,9 @@ function AccountMarket({ user }: { user: User }) {
                   <Button
                     size="sm"
                     className="rounded-xl gap-1.5"
-                    disabled={!!busy || (!prUrls[job.id]?.trim() && !workNotes[job.id]?.trim())}
+                    disabled={!!busy || (!prUrls[job.id]?.trim() && !workNotes[job.id]?.trim()) ||
+                      // The contract refuses late work.
+                      (job.status === 'claimed' && !!job.timeout?.ready)}
                     onClick={() =>
                       act(
                         `submit_${job.id}`,

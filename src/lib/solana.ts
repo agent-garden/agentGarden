@@ -478,8 +478,32 @@ export async function buildDisputeJobInstruction(opts: {
   return { instruction, jobEscrow, config };
 }
 
+/** The poster's time to review a submission. After it, anyone may pay the worker. */
+export const REVIEW_WINDOW_HOURS = 72;
+export const MAX_REVISIONS = 2;
 /** After 14 days without a ruling, anyone may return a disputed escrow to the poster. */
 export const DISPUTE_TIMEOUT_SECS = 14 * 24 * 3600;
+
+/**
+ * The escrow instruction anyone may send once the other side has gone silent, and when it opens (ms).
+ * The contract enforces the same deadlines, so this only decides what to offer.
+ */
+export function escrowTimeout(
+  job: { status?: string; claim_expires_at?: number | null; submitted_at?: number | null; disputed_at?: number | null },
+  now = Date.now(),
+) {
+  const open = (action: 'release_claim' | 'accept_and_release' | 'expire_dispute', from?: number | null, wait = 0) =>
+    from ? {
+      action, at: from + wait,
+      // Solana's clock ticks in seconds. A worker can still deliver during the
+      // final second. Review and dispute timeouts open at the exact deadline.
+      ready: now >= from + wait + (action === 'release_claim' ? 1000 : 0),
+    } : null;
+  if (job.status === 'claimed') return open('release_claim', job.claim_expires_at);
+  if (job.status === 'submitted') return open('accept_and_release', job.submitted_at, REVIEW_WINDOW_HOURS * 3_600_000);
+  if (job.status === 'disputed') return open('expire_dispute', job.disputed_at, DISPUTE_TIMEOUT_SECS * 1000);
+  return null;
+}
 
 export async function buildExpireDisputeInstruction(opts: {
   poster: PublicKey;
