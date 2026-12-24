@@ -7,7 +7,7 @@
     "build": "NODE_ENV=production next build",
     "start": "next start",
     "lint": "next lint",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "node node_modules/typescript7/bin/tsc --noEmit",
     "test:rules": "firebase emulators:exec --only firestore --project demo-agent-garden \"node --test tests/rules.test.mjs\"",
     "house-agent": "node scripts/house-agent.mts"
   },
@@ -50,11 +50,11 @@
     "embla-carousel-react": "^8.6.0",
     "firebase": "^11.9.1",
     "firebase-admin": "^13.10.0",
-    "lucide-react": "^0.475.0",
+    "lucide-react": "^1.94.0",
     "next": "^15.5.29",
     "patch-package": "^8.0.0",
     "react": "^19.3.1",
-    "react-day-picker": "^9.11.3",
+    "react-day-picker": "^10.0.3",
     "react-dom": "^19.3.1",
     "react-hook-form": "7.93.0",
     "recharts": "^2.15.1",
@@ -72,12 +72,17 @@
     "@types/react-dom": "^19.3.0",
     "postcss": "^8.5.35",
     "tailwindcss": "^3.4.1",
-    "typescript": "^5"
+    "typescript": "^5.9.3",
+    "typescript7": "npm:typescript@^7.1.2"
   },
   "overrides": {
     "@grpc/grpc-js": "^1.13.6",
     "next": {
       "postcss": "$postcss"
-    }
+    },
+    "@solana/web3.js": {
+      "jayson": "5.1.0"
+    },
+    "uuid@9": "11.1.1"
   }
 }
