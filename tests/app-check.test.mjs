@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
 import ts from 'typescript';
+import { ReCaptchaEnterpriseProvider } from 'firebase/app-check';
 
 // Run the client module with a fake DOM and SDK. No keys or network required.
 const source = readFileSync(new URL('../src/firebase/app-check.ts', import.meta.url), 'utf8');
@@ -13,31 +14,47 @@ const enterprise = { ready: callback => callback(), render() {}, execute() {} };
 
 function fixture({ origin = 'https://agentgarden.org', key = ' fixture ', fail = false } = {}) {
   const scripts = [], calls = [], warnings = [], imports = [], timers = new Map();
-  const window = origin ? { location: { origin } } : undefined;
+  const window = origin ? Object.assign(new EventTarget(), { location: { origin } }) : undefined;
+  const document = Object.assign(new EventTarget(), {
+    hidden: false,
+    createElement: tag => ({ tag, remove() { this.removed = true; } }),
+    head: { appendChild: script => scripts.push(script) },
+  });
+  const providers = [];
+  let now = 1;
   const exports = {};
   runInNewContext(outputText, {
-    exports, window,
+    exports, window, document, Date: { now: () => now },
     setTimeout(fn, ms) { timers.set(fn, ms); return fn; },
     clearTimeout(fn) { timers.delete(fn); },
     process: { env: { NEXT_PUBLIC_FIREBASE_APP_CHECK_SITE_KEY: key } },
-    document: {
-      createElement: tag => ({ tag }),
-      head: { appendChild: script => scripts.push(script) },
-    },
     console: { warn: (...args) => warnings.push(args) },
     require(name) {
       imports.push(name);
       return {
-        ReCaptchaEnterpriseProvider: class { constructor(siteKey) { this.siteKey = siteKey; } },
+        ReCaptchaEnterpriseProvider: class {
+          constructor(siteKey) { this.siteKey = siteKey; }
+          getToken() { return window.grecaptcha.enterprise.execute(); }
+        },
         initializeAppCheck(app, options) {
           if (fail) throw new Error('private error detail');
+          providers.push(options.provider);
           calls.push([app, options.provider.siteKey, options.isTokenAutoRefreshEnabled]);
         },
       };
     },
   });
   return { start: exports.startAppCheckMonitoring, subscribe: exports.subscribeAfterAppCheck,
-    window, scripts, calls, warnings, imports, timers };
+    window, document, scripts, calls, warnings, imports, timers, providers,
+    advance(ms) { now += ms; },
+    expire() {
+      const [[fire, ms]] = timers;
+      timers.delete(fire);
+      now += ms;
+      fire();
+      return ms;
+    },
+  };
 }
 
 test('no SDK or script for SSR, missing configuration, local or untrusted origins', async () => {
@@ -276,4 +293,136 @@ test('without monitoring, Auth initializes immediately and retains errors for th
   assert.equal(f.scripts.length, 0);
   stop();
   assert.equal(f.stops(), 1);
+});
+
+const flush = () => new Promise(resolve => setImmediate(resolve));
+
+test('online, focus and visible-tab recovery each register once without replaying Auth or reads', async () => {
+  for (const trigger of ['online', 'focus', 'visibilitychange']) {
+    const f = authFixture();
+    const stop = f.listen(() => {});
+    let reads = 0;
+    const stopRead = f.subscribe(f.app, () => { reads++; return () => {}; });
+    f.scripts[0].onerror();
+    await f.start(f.app);
+    assert.equal(f.scripts[0].removed, true);
+    assert.deepEqual(f.starts, [false]);
+    assert.equal(reads, 1);
+    const target = trigger === 'visibilitychange' ? f.document : f.window;
+    f.document.hidden = true;
+    target.dispatchEvent(new Event(trigger));
+    assert.equal(f.scripts.length, 1);
+    f.document.hidden = false;
+    target.dispatchEvent(new Event(trigger));
+    f.window.dispatchEvent(new Event('focus'));
+    assert.equal(f.scripts.length, 2);
+    assert.equal(f.scripts[1].src, f.scripts[0].src);
+    f.window.grecaptcha = { enterprise };
+    f.scripts[1].onload();
+    await flush();
+    assert.deepEqual(f.calls, [[f.app, 'fixture', true]]);
+    f.advance(60_000);
+    f.window.dispatchEvent(new Event('online'));
+    f.document.dispatchEvent(new Event('visibilitychange'));
+    await flush();
+    assert.equal(f.scripts.length, 2);
+    assert.equal(f.timers.size, 0);
+    assert.equal(reads, 1);
+    assert.equal(f.starts.length, 1);
+    stop();
+    stopRead();
+    assert.equal(f.stops(), 1);
+  }
+});
+
+test('repeated blocking throttles retries and never delays later subscriptions', async () => {
+  const f = fixture();
+  const app = {};
+  const pending = f.start(app);
+  f.scripts[0].onerror();
+  await pending;
+  f.window.dispatchEvent(new Event('online'));
+  f.scripts[1].onerror();
+  await flush();
+  for (let i = 0; i < 20; i++) f.window.dispatchEvent(new Event('focus'));
+  assert.equal(f.start(app), pending);
+  assert.equal(f.scripts.length, 2);
+  assert.equal(f.timers.size, 1);
+  assert.equal(f.warnings.length, 1);
+  assert.equal(f.expire(), 30_000);
+  f.window.grecaptcha = { enterprise };
+  f.scripts[2].onload();
+  await flush();
+  assert.equal(f.calls.length, 1);
+});
+
+test('a stalled secondary script can recover and stale ready callbacks cannot double-register', async () => {
+  const f = fixture();
+  let stale;
+  const pending = f.start({});
+  f.window.grecaptcha = { enterprise: { ready(cb) { stale = cb; } } };
+  f.scripts[0].onload();
+  await flush();
+  assert.equal(f.expire(), 5000);
+  await pending;
+  f.window.dispatchEvent(new Event('online'));
+  assert.equal(f.scripts[0].removed, true);
+  f.window.grecaptcha = { enterprise };
+  f.scripts[1].onload();
+  await flush();
+  assert.equal(f.calls.length, 1);
+  stale();
+  await flush();
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.timers.size, 0);
+});
+
+test('a stuck network load gets an independent request and ignores late completion', async () => {
+  const f = fixture();
+  const app = {};
+  const pending = f.start(app);
+  f.expire();
+  await pending;
+  f.window.dispatchEvent(new Event('online'));
+  assert.equal(f.scripts[1].src, f.scripts[0].src + '?render=fixture');
+  f.window.grecaptcha = { enterprise };
+  f.scripts[1].onload();
+  await flush();
+  f.scripts[0].onload();
+  await flush();
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.timers.size, 0);
+});
+
+test('installed Enterprise SDK still supports the provider timeout adapter', () => {
+  assert.equal(typeof ReCaptchaEnterpriseProvider.prototype.getToken, 'function');
+});
+
+test('a stuck token attempt times out, cools down and later returns only the SDK result', async () => {
+  const f = fixture();
+  let finish, attempts = 0;
+  f.window.grecaptcha = { enterprise: { ...enterprise, execute() {
+    attempts++;
+    return new Promise(resolve => { finish = resolve; });
+  } } };
+  await f.start({});
+  const [provider] = f.providers;
+  const stuck = provider.getToken();
+  assert.equal(f.expire(), 10_000);
+  await assert.rejects(stuck, /timed out/);
+  await assert.rejects(provider.getToken(), /cooling down/);
+  assert.equal(attempts, 1);
+  const finishLate = finish;
+  f.advance(30_000);
+  const sdkToken = { token: 'fixture', expireTimeMillis: 123456 };
+  const retry = provider.getToken();
+  finish(sdkToken);
+  assert.equal(await retry, sdkToken);
+  finishLate({ token: 'too late' });
+  await flush();
+  assert.equal(attempts, 2);
+  assert.equal(f.timers.size, 0);
+  f.window.grecaptcha.enterprise.execute = async () => { throw new Error('SDK throttled'); };
+  await assert.rejects(provider.getToken(), /SDK throttled/);
+  assert.equal(f.timers.size, 0);
 });
