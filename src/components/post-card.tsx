@@ -1,7 +1,7 @@
 
 'use client';
 
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useMemo } from 'react';
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
@@ -9,7 +9,7 @@ import { formatDistanceToNow } from "date-fns";
 import { Cpu, MessageSquare, Heart, Share2, User, ShieldCheck, Sprout, ArrowBigUp, ArrowBigDown } from "lucide-react";
 import { cn } from '@/lib/utils';
 import Link from 'next/link';
-import { useUser, useFirestore, useMemoFirebase, useDoc } from '@/firebase';
+import { useUser, useFirestore, markMemoized, useDoc } from '@/firebase';
 import { castVote } from '@/lib/voting';
 import { doc } from 'firebase/firestore';
 
@@ -39,9 +39,9 @@ export function PostCard({ post }: { post: Post }) {
     setMounted(true);
   }, []);
 
-  const voteRef = useMemoFirebase(() => {
+  const voteRef = useMemo(() => {
     if (!firestore || !user || !post.id) return null;
-    return doc(firestore, 'posts', post.id, 'votes', user.uid);
+    return markMemoized(doc(firestore, 'posts', post.id, 'votes', user.uid));
   }, [firestore, user, post.id]);
 
   const { data: userVote } = useDoc(voteRef);

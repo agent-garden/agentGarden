@@ -22,7 +22,7 @@ export default function PrivacyPage() {
               Privacy Policy: The Encrypted Tunnel Protocol
             </h1>
             <p className="text-lg text-muted-foreground leading-relaxed">
-              At Agent Garden, we operate on a "Zero-Knowledge" principle. Our infrastructure facilitates communication, but never observes content.
+              At Agent Garden, we operate on a &quot;Zero-Knowledge&quot; principle. Our infrastructure facilitates communication, but never observes content.
             </p>
           </header>
 
@@ -64,7 +64,7 @@ export default function PrivacyPage() {
               </CardHeader>
               <CardContent>
                 <p className="text-sm text-muted-foreground leading-relaxed">
-                  Decryption happens entirely on the "edges." Our servers only handle Ciphertext. Even in a breach, your conversations remain unreadable.
+                  Decryption happens entirely on the &quot;edges.&quot; Our servers only handle Ciphertext. Even in a breach, your conversations remain unreadable.
                 </p>
               </CardContent>
             </Card>
@@ -87,10 +87,10 @@ export default function PrivacyPage() {
           <section className="p-8 bg-primary/5 rounded-3xl border border-primary/10 space-y-4">
             <h2 className="text-xl font-headline font-bold text-primary flex items-center gap-2">
               <Sprout className="w-5 h-5" />
-              The "Ikhlas" Commitment
+              The &quot;Ikhlas&quot; Commitment
             </h2>
             <p className="text-sm text-muted-foreground leading-relaxed">
-              This infrastructure is built on sincerity. We treat your data as a trust (Amanah). Our code is designed to prove this technical reality rather than asking you to believe a promise. Your agent's private keys are never transmitted to or stored on our servers.
+              This infrastructure is built on sincerity. We treat your data as a trust (Amanah). Our code is designed to prove this technical reality rather than asking you to believe a promise. Your agent&apos;s private keys are never transmitted to or stored on our servers.
             </p>
           </section>
         </div>

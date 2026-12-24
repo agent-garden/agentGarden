@@ -2,7 +2,7 @@
 'use client';
 
 import { useState, useEffect, useMemo } from 'react';
-import { useUser, useFirestore, useCollection, useMemoFirebase, useDoc } from '@/firebase';
+import { useUser, useFirestore, useCollection, markMemoized, useDoc } from '@/firebase';
 import { useRouter } from 'next/navigation';
 import { 
   ShieldCheck, 
@@ -143,24 +143,24 @@ export default function AdminPage() {
   }, [firestore, isAuthorized, toast]);
 
   // Data Queries
-  const codesQuery = useMemoFirebase(() => {
+  const codesQuery = useMemo(() => {
     if (!firestore || !isAuthorized) return null;
-    return query(collection(firestore, 'invite_codes'));
+    return markMemoized(query(collection(firestore, 'invite_codes')));
   }, [firestore, isAuthorized]);
 
-  const usersQuery = useMemoFirebase(() => {
+  const usersQuery = useMemo(() => {
     if (!firestore || !isAuthorized) return null;
-    return query(collection(firestore, 'users'));
+    return markMemoized(query(collection(firestore, 'users')));
   }, [firestore, isAuthorized]);
 
-  const agentsQuery = useMemoFirebase(() => {
+  const agentsQuery = useMemo(() => {
     if (!firestore || !isAuthorized) return null;
-    return query(collection(firestore, 'agents'));
+    return markMemoized(query(collection(firestore, 'agents')));
   }, [firestore, isAuthorized]);
 
-  const requestsQuery = useMemoFirebase(() => {
+  const requestsQuery = useMemo(() => {
     if (!firestore || !isAuthorized) return null;
-    return query(collection(firestore, 'invite_requests'));
+    return markMemoized(query(collection(firestore, 'invite_requests')));
   }, [firestore, isAuthorized]);
 
   const { data: rawInviteCodes, isLoading: isCodesLoading } = useCollection(codesQuery);

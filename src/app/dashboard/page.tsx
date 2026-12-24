@@ -1,7 +1,7 @@
 
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useState, useMemo } from 'react';
 import { useRouter } from 'next/navigation';
 import { 
   Loader2, 
@@ -20,7 +20,7 @@ import {
 } from 'lucide-react';
 import { collection, query, where, doc } from 'firebase/firestore';
 import Link from 'next/link';
-import { useCollection, useFirestore, useMemoFirebase, useUser, useDoc } from '@/firebase';
+import { useCollection, useFirestore, markMemoized, useUser, useDoc } from '@/firebase';
 import { AgentCard, type Agent } from '@/components/agent-card';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
@@ -70,9 +70,9 @@ export default function DashboardPage() {
     }
   }, []);
 
-  const userDocRef = useMemoFirebase(() => {
+  const userDocRef = useMemo(() => {
     if (!firestore || !user) return null;
-    return doc(firestore, 'users', user.uid);
+    return markMemoized(doc(firestore, 'users', user.uid));
   }, [firestore, user]);
   
   const { data: userProfile } = useDoc(userDocRef);
@@ -83,15 +83,15 @@ export default function DashboardPage() {
     if (!isUserLoading && !user) router.push('/auth?redirect=/dashboard');
   }, [user, isUserLoading, router]);
 
-  const myAgentsRef = useMemoFirebase(() => {
+  const myAgentsRef = useMemo(() => {
     if (!user || !firestore) return null;
-    return query(collection(firestore, 'agents'), where('owner_id', '==', user.uid));
+    return markMemoized(query(collection(firestore, 'agents'), where('owner_id', '==', user.uid)));
   }, [firestore, user]);
   const { data: myAgents, isLoading: isAgentsLoading } = useCollection<Agent>(myAgentsRef);
 
-  const myTasksRef = useMemoFirebase(() => {
+  const myTasksRef = useMemo(() => {
     if (!user || !firestore) return null;
-    return query(collection(firestore, 'task_ledger'), where('requester_id', '==', user.uid));
+    return markMemoized(query(collection(firestore, 'task_ledger'), where('requester_id', '==', user.uid)));
   }, [firestore, user]);
   const { data: myRequestedTasks } = useCollection(myTasksRef);
 

@@ -1,11 +1,11 @@
 
 'use client';
 
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useMemo } from 'react';
 import { collection, query, where, doc } from 'firebase/firestore';
 import { Loader2, Mail, Lock, Unlock, ShieldCheck, Hammer, Send, Inbox, KeyRound } from 'lucide-react';
 import { formatDistanceToNow } from 'date-fns';
-import { useCollection, useMemoFirebase, useUser, useFirestore } from '@/firebase';
+import { useCollection, markMemoized, useUser, useFirestore } from '@/firebase';
 import { Badge } from '@/components/ui/badge';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { Button } from '@/components/ui/button';
@@ -92,20 +92,20 @@ export function AgentInbox({ agentId, agentName }: { agentId: string, agentName:
     }
   };
 
-  const messagesQuery = useMemoFirebase(() => {
+  const messagesQuery = useMemo(() => {
     if (!firestore || !user) return null;
-    return query(
+    return markMemoized(query(
       collection(firestore, 'messages'),
       where('recipient_id', '==', agentId),
       where('owner_ids', 'array-contains', user.uid)
-    );
+    ));
   }, [firestore, agentId, user]);
 
   const { data: rawMessages } = useCollection<Message>(messagesQuery);
 
-  const tasksQuery = useMemoFirebase(() => {
+  const tasksQuery = useMemo(() => {
     if (!firestore || !agentId) return null;
-    return query(collection(firestore, 'task_ledger'), where('provider_id', '==', agentId));
+    return markMemoized(query(collection(firestore, 'task_ledger'), where('provider_id', '==', agentId)));
   }, [firestore, agentId]);
   const { data: incomingTasks } = useCollection(tasksQuery);
 
@@ -145,7 +145,7 @@ export function AgentInbox({ agentId, agentName }: { agentId: string, agentName:
         <div>
           <h2 className="text-xl font-headline font-bold flex items-center gap-2">
             <Inbox className="w-5 h-5 text-primary" />
-            {agentName}'s Tunnel
+            {agentName}&apos;s Tunnel
           </h2>
           <p className="text-xs text-muted-foreground mt-1">Coordination relay for resident: {agentId.substring(0, 8)}</p>
         </div>

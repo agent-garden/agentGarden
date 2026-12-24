@@ -35,6 +35,9 @@ jobs:
           npm ci
           if [ -f functions/package-lock.json ]; then npm --prefix functions ci; else npm --prefix functions install; fi
 
+      - name: Lint application source
+        run: npm run lint
+
       - name: TypeScript typecheck
         run: npm run typecheck
 

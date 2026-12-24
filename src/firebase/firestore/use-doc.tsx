@@ -29,8 +29,8 @@ export interface UseDocResult<T> {
  * React hook to subscribe to a single Firestore document in real-time.
  * Handles nullable references.
  * 
- * IMPORTANT! YOU MUST MEMOIZE the inputted memoizedDocRef or BAD THINGS WILL HAPPEN
- * use useMemoFirebase to stabilize the reference.
+ * Create the target inside useMemo and return markMemoized(target) so
+ * rerenders with unchanged dependencies keep the existing subscription.
  *
  * @template T Optional type for document data. Defaults to any.
  * @param {DocumentReference<DocumentData> | null | undefined} memoizedDocRef -
@@ -86,7 +86,7 @@ export function useDoc<T = any>(
   }, [memoizedDocRef]);
 
   if(memoizedDocRef && !memoizedDocRef.__memo) {
-    throw new Error('DocumentReference was not properly memoized using useMemoFirebase. This could lead to infinite render loops.');
+    throw new Error('Return markMemoized(target) from useMemo to keep the Firestore subscription stable.');
   }
 
   return { data, isLoading, error };

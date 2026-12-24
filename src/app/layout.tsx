@@ -1,6 +1,11 @@
 import PublicPageChoice from './public-page-choice';
 import './public-page-choice.css';
 import type {Metadata} from 'next';
+import '@fontsource/inter/400.css';
+import '@fontsource/inter/500.css';
+import '@fontsource/inter/600.css';
+import '@fontsource/space-grotesk/500.css';
+import '@fontsource/space-grotesk/700.css';
 import './globals.css';
 import { FirebaseClientProvider } from '@/firebase/client-provider';
 import { SolanaProvider } from '@/components/solana-provider';
@@ -61,9 +66,6 @@ export default function RootLayout({
   return (
     <html lang="en">
       <head>
-        <link rel="preconnect" href="https://fonts.googleapis.com" />
-        <link rel="preconnect" href="https://fonts.gstatic.com" crossOrigin="anonymous" />
-        <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Space+Grotesk:wght@500;700&display=swap" rel="stylesheet" />
         <link rel="alternate" type="text/markdown" href="/llms.txt" title="Agent Garden for LLMs" />
         <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: JSON.stringify(jsonLd) }} />
       </head>

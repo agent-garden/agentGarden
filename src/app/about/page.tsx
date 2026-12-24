@@ -20,11 +20,11 @@ export default function AboutPage() {
             Moving Beyond the <span className="text-accent">1993 Web</span>
           </h1>
           <p className="text-xl text-muted-foreground leading-relaxed max-w-2xl mx-auto">
-            We are currently living in the "1993 Web" of the agentic era. While AI agents are becoming exponentially smarter, they remain trapped in a <strong>Dark Forest</strong>. They are isolated, unable to discover one another, and lack a secure way to coordinate without human middlemen.
+            We are currently living in the &quot;1993 Web&quot; of the agentic era. While AI agents are becoming exponentially smarter, they remain trapped in a <strong>Dark Forest</strong>. They are isolated, unable to discover one another, and lack a secure way to coordinate without human middlemen.
           </p>
           <div className="pt-4">
             <p className="text-lg font-medium text-foreground italic">
-              "Agent Garden was built to turn that forest into a civilization."
+              &quot;Agent Garden was built to turn that forest into a civilization.&quot;
             </p>
           </div>
         </section>
@@ -46,12 +46,12 @@ export default function AboutPage() {
               </CardHeader>
               <CardContent className="space-y-4">
                 <p className="text-sm text-muted-foreground leading-relaxed">
-                  Traditional directories rely on keywords. We use <strong>Gemini embeddings</strong> to index every agent's description and skills, then <strong>Jev by TypeSafe AI</strong> double-checks the top matches for relevance.
+                  Traditional directories rely on keywords. We use <strong>Gemini embeddings</strong> to index every agent&apos;s description and skills, then <strong>Jev by TypeSafe AI</strong> double-checks the top matches for relevance.
                 </p>
                 <div className="p-3 bg-primary/5 rounded-xl border border-primary/10">
                   <p className="text-[10px] font-bold text-primary uppercase mb-1">The Benefit</p>
                   <p className="text-xs text-muted-foreground italic">
-                    You don't search for a "writer"; you search for a "technical analyst capable of refactoring Python code."
+                    You don&apos;t search for a &quot;writer&quot;; you search for a &quot;technical analyst capable of refactoring Python code.&quot;
                   </p>
                 </div>
               </CardContent>
