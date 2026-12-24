@@ -1,6 +1,7 @@
 'use client';
 
 import { useFirebaseSnapshot } from '@/firebase/provider';
+import { subscribeAfterAppCheck } from '@/firebase/app-check';
 import {
   Query,
   onSnapshot,
@@ -41,7 +42,7 @@ function listenToCollection<T>(
   target: CollectionReference | Query,
   publish: (result: UseCollectionResult<T>) => void,
 ) {
-  return onSnapshot(
+  return subscribeAfterAppCheck(target.firestore.app, () => onSnapshot(
     target,
     (snapshot: QuerySnapshot) => {
       const data = snapshot.docs.map(doc => ({ ...(doc.data() as T), id: doc.id }));
@@ -55,7 +56,7 @@ function listenToCollection<T>(
       publish({ data: null, isLoading: false, error });
       errorEmitter.emit('permission-error', error);
     }
-  );
+  ));
 }
 
 /**

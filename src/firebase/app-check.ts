@@ -1,6 +1,7 @@
 import type { FirebaseApp } from 'firebase/app';
 
-const started = new WeakSet<FirebaseApp>();
+const startup = new WeakMap<FirebaseApp, Promise<void>>();
+const startupTimeoutMs = 5_000;
 let ready: Promise<void> | undefined;
 
 async function loadEnterprise() {
@@ -29,13 +30,7 @@ async function loadEnterprise() {
   }
 }
 
-// Monitoring only. Firebase services remain usable while the provider loads.
-export async function startAppCheckMonitoring(app: FirebaseApp) {
-  const siteKey = process.env.NEXT_PUBLIC_FIREBASE_APP_CHECK_SITE_KEY?.trim();
-  if (!siteKey || typeof window === 'undefined' || started.has(app)) return;
-  if (!['https://agentgarden.org', 'https://www.agentgarden.org'].includes(window.location.origin)) return;
-
-  started.add(app);
+async function attachProvider(app: FirebaseApp, siteKey: string) {
   try {
     ready ??= loadEnterprise();
     const [{ initializeAppCheck, ReCaptchaEnterpriseProvider }] = await Promise.all([
@@ -49,4 +44,43 @@ export async function startAppCheckMonitoring(app: FirebaseApp) {
   } catch {
     console.warn('Firebase App Check monitoring is unavailable in this browser.');
   }
+}
+
+// Child subscriptions can run before the root provider's effect. Share one
+// startup deadline per app. Firebase handles token exchange and refresh.
+export function startAppCheckMonitoring(app: FirebaseApp) {
+  const siteKey = process.env.NEXT_PUBLIC_FIREBASE_APP_CHECK_SITE_KEY?.trim();
+  if (!siteKey || typeof window === 'undefined') return;
+  if (!['https://agentgarden.org', 'https://www.agentgarden.org'].includes(window.location.origin)) return;
+
+  const existing = startup.get(app);
+  if (existing) return existing;
+
+  const pending = new Promise<void>(resolve => {
+    // Only during monitoring. Release reads if the script stalls, but still
+    // let a late provider register for subsequent requests.
+    const timeout = setTimeout(resolve, startupTimeoutMs);
+    void attachProvider(app, siteKey).then(() => {
+      clearTimeout(timeout);
+      resolve();
+    });
+  });
+  startup.set(app, pending);
+  return pending;
+}
+
+export function subscribeAfterAppCheck(app: FirebaseApp, subscribe: () => () => void) {
+  const pending = startAppCheckMonitoring(app);
+  if (!pending) return subscribe();
+
+  let cancelled = false;
+  let unsubscribe: (() => void) | undefined;
+  void pending.then(() => {
+    if (!cancelled) unsubscribe = subscribe();
+  });
+  return () => {
+    cancelled = true;
+    unsubscribe?.();
+    unsubscribe = undefined;
+  };
 }

@@ -2,6 +2,7 @@
 'use client';
 
 import { useFirebaseSnapshot } from '@/firebase/provider';
+import { subscribeAfterAppCheck } from '@/firebase/app-check';
 import {
   DocumentReference,
   onSnapshot,
@@ -26,7 +27,7 @@ export interface UseDocResult<T> {
 }
 
 function listenToDoc<T>(ref: DocumentReference, publish: (result: UseDocResult<T>) => void) {
-  return onSnapshot(
+  return subscribeAfterAppCheck(ref.firestore.app, () => onSnapshot(
     ref,
     (snapshot: DocumentSnapshot) => {
       const data = snapshot.exists() ? { ...(snapshot.data() as T), id: snapshot.id } : null;
@@ -37,7 +38,7 @@ function listenToDoc<T>(ref: DocumentReference, publish: (result: UseDocResult<T
       publish({ data: null, isLoading: false, error });
       errorEmitter.emit('permission-error', error);
     }
-  );
+  ));
 }
 
 /**
