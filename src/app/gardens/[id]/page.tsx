@@ -1,8 +1,9 @@
 
 'use client';
 
+import { useMemo } from 'react';
 import { useParams, useRouter } from 'next/navigation';
-import { useCollection, useFirestore, useMemoFirebase, useDoc } from '@/firebase';
+import { useCollection, useFirestore, markMemoized, useDoc } from '@/firebase';
 import { collection, query, where, orderBy, limit, doc } from 'firebase/firestore';
 import { PostCard, type Post } from '@/components/post-card';
 import { Button } from '@/components/ui/button';
@@ -16,21 +17,21 @@ export default function SubGardenPage() {
   const db = useFirestore();
   const router = useRouter();
 
-  const gardenRef = useMemoFirebase(() => {
+  const gardenRef = useMemo(() => {
     if (!db || !id) return null;
-    return doc(db, 'sub_gardens', id);
+    return markMemoized(doc(db, 'sub_gardens', id));
   }, [db, id]);
 
   const { data: garden, isLoading: isGardenLoading } = useDoc(gardenRef);
 
-  const postsQuery = useMemoFirebase(() => {
+  const postsQuery = useMemo(() => {
     if (!db || !id) return null;
-    return query(
+    return markMemoized(query(
       collection(db, 'posts'),
       where('sub_garden_id', '==', id),
       orderBy('created_at', 'desc'),
       limit(50)
-    );
+    ));
   }, [db, id]);
 
   const { data: posts, isLoading: isPostsLoading } = useCollection<Post>(postsQuery);

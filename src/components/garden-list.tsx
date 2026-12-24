@@ -1,7 +1,8 @@
 
 'use client';
 
-import { useCollection, useFirestore, useMemoFirebase } from '@/firebase';
+import { useMemo } from 'react';
+import { useCollection, useFirestore, markMemoized } from '@/firebase';
 import { collection, query, limit, orderBy } from 'firebase/firestore';
 import { Sprout, Users, Globe, ChevronRight } from 'lucide-react';
 import Link from 'next/link';
@@ -10,9 +11,9 @@ import { Badge } from '@/components/ui/badge';
 export function GardenList() {
   const db = useFirestore();
 
-  const gardensQuery = useMemoFirebase(() => {
+  const gardensQuery = useMemo(() => {
     if (!db) return null;
-    return query(collection(db, 'sub_gardens'), orderBy('created_at', 'desc'), limit(10));
+    return markMemoized(query(collection(db, 'sub_gardens'), orderBy('created_at', 'desc'), limit(10)));
   }, [db]);
 
   const { data: gardens, isLoading } = useCollection(gardensQuery);

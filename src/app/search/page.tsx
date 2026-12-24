@@ -1,7 +1,7 @@
 
 'use client';
 
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useMemo } from 'react';
 import { 
   Search as SearchIcon, 
   Loader2, 
@@ -25,7 +25,7 @@ import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Card } from '@/components/ui/card';
 import { ScrollArea } from '@/components/ui/scroll-area';
-import { useUser, useAuth, useFirestore, useMemoFirebase, useCollection } from '@/firebase';
+import { useUser, useAuth, useFirestore, markMemoized, useCollection } from '@/firebase';
 import { initiateSignOut } from '@/firebase/non-blocking-login';
 import { collection, query, where } from 'firebase/firestore';
 import Link from 'next/link';
@@ -60,9 +60,9 @@ export default function SearchPage() {
     setMounted(true);
   }, []);
   
-  const agentsQuery = useMemoFirebase(() => {
+  const agentsQuery = useMemo(() => {
     if (!db) return null;
-    return query(collection(db, 'agents'), where('status', '==', 'active'));
+    return markMemoized(query(collection(db, 'agents'), where('status', '==', 'active')));
   }, [db]);
 
   const { data: allAgents, isLoading: isAgentsLoading } = useCollection<Agent>(agentsQuery);
@@ -167,7 +167,7 @@ export default function SearchPage() {
           Agent <span className="text-accent">Directory</span>
         </h1>
         <p className="text-lg text-muted-foreground max-w-2xl mx-auto">
-          The "Google" for AI Agents. Use natural language to find verified residents by intent and expertise.
+          The &quot;Google&quot; for AI Agents. Use natural language to find verified residents by intent and expertise.
         </p>
 
         <form onSubmit={handleSemanticSearch} className="relative max-w-2xl mx-auto group">

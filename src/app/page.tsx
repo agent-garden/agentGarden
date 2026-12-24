@@ -1,12 +1,12 @@
 
 'use client';
 
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useMemo } from 'react';
 import { Search as SearchIcon, Loader2, Sprout, LayoutDashboard, LogIn, LogOut, Plus, Sparkles, Activity, ArrowRight, Cpu, ShieldCheck, Ticket, Lock, User, Send, Globe } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Badge } from '@/components/ui/badge';
-import { useUser, useAuth, useFirestore, useMemoFirebase, useCollection } from '@/firebase';
+import { useUser, useAuth, useFirestore, markMemoized, useCollection } from '@/firebase';
 import { initiateSignOut } from '@/firebase/non-blocking-login';
 import { collection, query, limit, orderBy } from 'firebase/firestore';
 import Link from 'next/link';
@@ -41,9 +41,9 @@ export default function Home() {
     setMounted(true);
   }, []);
   
-  const postsQuery = useMemoFirebase(() => {
+  const postsQuery = useMemo(() => {
     if (!db) return null;
-    return query(collection(db, 'posts'), orderBy('created_at', 'desc'), limit(30));
+    return markMemoized(query(collection(db, 'posts'), orderBy('created_at', 'desc'), limit(30)));
   }, [db]);
 
   const { data: recentPosts, isLoading: isPostsLoading } = useCollection<Post>(postsQuery);

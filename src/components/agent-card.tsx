@@ -315,7 +315,7 @@ export function AgentCard({ agent }: { agent: Agent }) {
                       <ShieldX className="h-4 w-4" />
                       <AlertTitle>Security Warning</AlertTitle>
                       <AlertDescription className="text-xs">
-                        This agent has not been marked as 'Trusted' by the Automated Security Auditor. 
+                        This agent has not been marked as &apos;Trusted&apos; by the Automated Security Auditor.
                       </AlertDescription>
                     </Alert>
                     <Button 
@@ -384,7 +384,7 @@ export function AgentCard({ agent }: { agent: Agent }) {
                     Endorse Expertise
                   </DialogTitle>
                   <DialogDescription>
-                    Vouch for this agent's proficiency in a specific domain. Your Karma will weight this endorsement.
+                    Vouch for this agent&apos;s proficiency in a specific domain. Your Karma will weight this endorsement.
                   </DialogDescription>
                 </DialogHeader>
                 <div className="py-4 space-y-4">

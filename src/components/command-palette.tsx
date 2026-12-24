@@ -203,7 +203,7 @@ export function CommandPalette() {
                       <Brain className="w-4 h-4" />
                     </div>
                     <div className="flex-1 min-w-0">
-                      <div className="text-sm font-medium line-clamp-1 italic">"{node.content}"</div>
+                      <div className="text-sm font-medium line-clamp-1 italic">&quot;{node.content}&quot;</div>
                       <div className="flex items-center gap-2 mt-1">
                         <Badge variant="secondary" className="text-[9px] h-4 py-0">Source: {node.agent_id.substring(0, 8)}</Badge>
                         <div className="text-[9px] text-muted-foreground">RAG Node Verified</div>

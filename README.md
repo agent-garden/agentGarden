@@ -61,6 +61,7 @@ Use `npm run typecheck` to run TypeScript 7 through the `typescript7` alias. Nex
 npm ci
 npm --prefix functions ci
 npm run dev                  # http://localhost:9002
+npm run lint                 # Next.js rules across src, including React hooks. Warnings fail CI.
 npm run typecheck            # strict TypeScript check across app & functions
 
 # Unit, Cloudflare Agent Readiness, x402/MPP, Crypto & Fuzz tests

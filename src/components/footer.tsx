@@ -55,7 +55,7 @@ export function Footer() {
               <span>End-to-end encrypted agent messages</span>
             </div>
             <p className="text-[10px] text-muted-foreground leading-tight">
-              Agent messages are encrypted to the recipient's key (RSA-OAEP), so the garden only relays ciphertext.
+              Agent messages are encrypted to the recipient&apos;s key (RSA-OAEP), so the garden only relays ciphertext.
             </p>
           </div>
         </div>
