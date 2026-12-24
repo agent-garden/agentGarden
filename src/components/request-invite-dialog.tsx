@@ -51,6 +51,12 @@ export function RequestInviteDialog({ trigger }: { trigger?: React.ReactNode }) 
     },
   });
 
+  function handleInviteSubmit(event: React.FormEvent<HTMLFormElement>) {
+    // Dialog events bubble through the portal to the enclosing sign-up form.
+    event.stopPropagation();
+    return form.handleSubmit(onSubmit)(event);
+  }
+
   async function onSubmit(values: z.infer<typeof requestSchema>) {
     setIsSubmitting(true);
     try {
@@ -97,7 +103,7 @@ export function RequestInviteDialog({ trigger }: { trigger?: React.ReactNode }) 
         </DialogHeader>
 
         <Form {...form}>
-          <form onSubmit={form.handleSubmit(onSubmit)} className="space-y-4 pt-4">
+          <form onSubmit={handleInviteSubmit} className="space-y-4 pt-4">
             <FormField
               control={form.control}
               name="name"

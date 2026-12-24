@@ -1,6 +1,6 @@
 'use client';
 
-import React, { createContext, useContext, ReactNode, useMemo, useState, useEffect } from 'react';
+import React, { createContext, useContext, ReactNode, useMemo, useSyncExternalStore } from 'react';
 import { FirebaseApp } from 'firebase/app';
 import { type DocumentReference, Firestore, type Query } from 'firebase/firestore';
 import { Auth, User, onAuthStateChanged } from 'firebase/auth';
@@ -16,7 +16,6 @@ interface FirebaseProviderProps {
 // Internal state for user authentication
 interface UserAuthState {
   user: User | null;
-  isUserLoading: boolean;
   userError: Error | null;
 }
 
@@ -52,6 +51,55 @@ export interface UserHookResult { // Renamed from UserAuthHookResult for consist
 // React Context
 export const FirebaseContext = createContext<FirebaseContextState | undefined>(undefined);
 
+type Listener<Source, Value> = (source: Source, publish: (value: Value) => void) => () => void;
+
+function createSnapshotStore<Source, Value>(
+  source: Source | null | undefined,
+  listen: Listener<Source, Value>,
+) {
+  let snapshot: Value | null = null;
+  return {
+    getSnapshot: () => snapshot,
+    subscribe(notify: () => void) {
+      if (!source) return () => {};
+      let active = true;
+      const unsubscribe = listen(source, (value) => {
+        if (!active) return;
+        snapshot = value;
+        notify();
+      });
+      return () => {
+        active = false;
+        unsubscribe();
+      };
+    },
+  };
+}
+
+/**
+ * Each source owns its latest snapshot. A new source starts pending immediately,
+ * even when switching back to a previously used reference after sign-out.
+ * Pass a stable listener function so rerenders keep the current subscription.
+ */
+export function useFirebaseSnapshot<Source, Value>(
+  source: Source | null | undefined,
+  listen: Listener<Source, Value>,
+): Value | null {
+  const store = useMemo(() => createSnapshotStore(source, listen), [source, listen]);
+  return useSyncExternalStore(store.subscribe, store.getSnapshot, () => null);
+}
+
+function listenToAuth(auth: Auth, publish: (state: UserAuthState) => void) {
+  return onAuthStateChanged(
+    auth,
+    (user) => publish({ user, userError: null }),
+    (error) => {
+      console.error("FirebaseProvider: onAuthStateChanged error:", error);
+      publish({ user: null, userError: error });
+    }
+  );
+}
+
 /**
  * FirebaseProvider manages and provides Firebase services and user authentication state.
  */
@@ -61,33 +109,7 @@ export const FirebaseProvider: React.FC<FirebaseProviderProps> = ({
   firestore,
   auth,
 }) => {
-  const [userAuthState, setUserAuthState] = useState<UserAuthState>({
-    user: null,
-    isUserLoading: true, // Start loading until first auth event
-    userError: null,
-  });
-
-  // Effect to subscribe to Firebase auth state changes
-  useEffect(() => {
-    if (!auth) { // If no Auth service instance, cannot determine user state
-      setUserAuthState({ user: null, isUserLoading: false, userError: new Error("Auth service not provided.") });
-      return;
-    }
-
-    setUserAuthState({ user: null, isUserLoading: true, userError: null }); // Reset on auth instance change
-
-    const unsubscribe = onAuthStateChanged(
-      auth,
-      (firebaseUser) => { // Auth state determined
-        setUserAuthState({ user: firebaseUser, isUserLoading: false, userError: null });
-      },
-      (error) => { // Auth listener error
-        console.error("FirebaseProvider: onAuthStateChanged error:", error);
-        setUserAuthState({ user: null, isUserLoading: false, userError: error });
-      }
-    );
-    return () => unsubscribe(); // Cleanup
-  }, [auth]); // Depends on the auth instance
+  const userAuthState = useFirebaseSnapshot(auth, listenToAuth);
 
   // Memoize the context value
   const contextValue = useMemo((): FirebaseContextState => {
@@ -97,9 +119,9 @@ export const FirebaseProvider: React.FC<FirebaseProviderProps> = ({
       firebaseApp: servicesAvailable ? firebaseApp : null,
       firestore: servicesAvailable ? firestore : null,
       auth: servicesAvailable ? auth : null,
-      user: userAuthState.user,
-      isUserLoading: userAuthState.isUserLoading,
-      userError: userAuthState.userError,
+      user: userAuthState?.user ?? null,
+      isUserLoading: !!auth && userAuthState === null,
+      userError: auth ? userAuthState?.userError ?? null : new Error("Auth service not provided."),
     };
   }, [firebaseApp, firestore, auth, userAuthState]);
 

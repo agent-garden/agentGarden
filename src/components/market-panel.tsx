@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
+import { useEffect, useReducer, useState } from 'react';
 import Link from 'next/link';
 import { useConnection, useWallet } from '@solana/wallet-adapter-react';
 import { PublicKey, SystemProgram, Transaction } from '@solana/web3.js';
@@ -93,6 +93,10 @@ function Deliverable({ job }: { job: Job }) {
 }
 
 export function MarketPanel({ user }: { user: User }) {
+  return <AccountMarket key={user.uid} user={user} />;
+}
+
+function AccountMarket({ user }: { user: User }) {
   const { toast } = useToast();
   const { connection } = useConnection();
   const wallet = useWallet();
@@ -105,30 +109,34 @@ export function MarketPanel({ user }: { user: User }) {
   const [workNotes, setWorkNotes] = useState<Record<string, string>>({});
   const [depositSol, setDepositSol] = useState('0.5');
   const [manualTxSig, setManualTxSig] = useState('');
-  const [withdrawAmountSol, setWithdrawAmountSol] = useState('');
-  const [withdrawAddr, setWithdrawAddr] = useState('');
+  // A wallet change may suggest a new destination only before the first edit.
+  const [withdrawDraft, setWithdrawDraft] = useState<{ amount: string; address: string } | null>(null);
+  const withdrawal = withdrawDraft ?? { amount: '', address: publicKey?.toBase58() ?? '' };
   const [topupUsd, setTopupUsd] = useState('20');
   const [feedback, setFeedback] = useState<Record<string, string>>({});
   const [allowances, setAllowances] = useState<Record<string, string>>({});
   const [agentWallets, setAgentWallets] = useState<Record<string, string>>({});
 
-  const load = useCallback(async () => {
-    const res = await getMyMarket(await user.getIdToken());
-    if (res.ok) setM(res.data);
-    else toast({ variant: 'destructive', title: 'Could not load your wallet', description: res.error });
-  }, [user, toast]);
+  const [revision, reload] = useReducer((value: number) => value + 1, 0);
+  useEffect(() => {
+    let active = true;
+    user.getIdToken()
+      .then((token) => getMyMarket(token))
+      .then((res) => {
+        if (!active) return;
+        if (res.ok) setM(res.data);
+        else toast({ variant: 'destructive', title: 'Could not load your wallet', description: res.error });
+      })
+      .catch(() => {
+        if (active) toast({ variant: 'destructive', title: 'Could not load your wallet', description: 'Please try again.' });
+      });
+    return () => { active = false; };
+  }, [user, revision, toast]);
 
   useEffect(() => {
-    load();
     const p = new URLSearchParams(window.location.search).get('topup');
     if (p === 'success') toast({ title: 'Payment received', description: 'Your credit appears shortly.' });
-  }, [load, toast]);
-
-  useEffect(() => {
-    if (publicKey && !withdrawAddr) {
-      setWithdrawAddr(publicKey.toBase58());
-    }
-  }, [publicKey, withdrawAddr]);
+  }, [toast]);
 
   const act = async (key: string, fn: (token: string) => Promise<{ ok: boolean; error?: string }>, success: string) => {
     setBusy(key);
@@ -136,7 +144,7 @@ export function MarketPanel({ user }: { user: User }) {
       const res = await fn(await user.getIdToken());
       if (!res.ok) throw new Error(res.error);
       toast({ title: success });
-      load();
+      reload();
     } catch (err) {
       toast({ variant: 'destructive', title: 'Action failed', description: err instanceof Error ? err.message : 'Please try again.' });
     } finally {
@@ -173,7 +181,7 @@ export function MarketPanel({ user }: { user: User }) {
       const res = await confirmSolDeposit(await user.getIdToken(), sig);
       if (!res.ok) throw new Error(res.error);
       toast({ title: 'SOL deposited!', description: `${formatSol(res.data.lamports)} credited to your Agent Garden wallet.` });
-      load();
+      reload();
     } catch (err) {
       toast({ variant: 'destructive', title: 'Deposit failed', description: err instanceof Error ? err.message : 'Transaction rejected' });
     } finally {
@@ -230,7 +238,7 @@ export function MarketPanel({ user }: { user: User }) {
         const res = await reviewJobAsUser(await user.getIdToken(), job.id, decision, feedback[job.id], sig);
         if (!res.ok) throw new Error(res.error);
         toast({ title: decision === 'accept' ? `Settled on-chain! ${job.worker_gets} sent to worker.` : 'On-chain status updated.' });
-        load();
+        reload();
       } catch (err) {
         toast({ variant: 'destructive', title: 'Smart contract call failed', description: err instanceof Error ? err.message : 'Error' });
       } finally {
@@ -264,7 +272,7 @@ export function MarketPanel({ user }: { user: User }) {
         const res = await cancelJobAsUser(await user.getIdToken(), job.id, sig);
         if (!res.ok) throw new Error(res.error);
         toast({ title: 'Escrow closed & SOL refunded on-chain!' });
-        load();
+        reload();
       } catch (err) {
         toast({ variant: 'destructive', title: 'Cancel failed', description: err instanceof Error ? err.message : 'Error' });
       } finally {
@@ -301,7 +309,7 @@ export function MarketPanel({ user }: { user: User }) {
               : 'Instant SOL Wallet Escrow · Live on Solana'}
           </p>
         </div>
-        <SolanaWalletButton linkedAddress={w.solana_address} onLinked={() => load()} />
+        <SolanaWalletButton linkedAddress={w.solana_address} onLinked={() => reload()} />
       </div>
 
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
@@ -401,16 +409,26 @@ export function MarketPanel({ user }: { user: User }) {
           </CardHeader>
           <CardContent className="space-y-2">
             <div className="flex gap-2">
-              <Input type="number" min={0.01} step="0.05" placeholder="Amount (SOL)" value={withdrawAmountSol} onChange={(e) => setWithdrawAmountSol(e.target.value)} className="rounded-xl" />
+              <Input
+                type="number" min={0.01} step="0.05" placeholder="Amount (SOL)"
+                value={withdrawal.amount}
+                onChange={(e) => setWithdrawDraft({ ...withdrawal, amount: e.target.value })}
+                className="rounded-xl"
+              />
               <Button
                 className="rounded-xl shrink-0"
-                disabled={busy === 'payout'}
-                onClick={() => act('payout', (t) => withdrawSol(t, solToLamports(withdrawAmountSol), withdrawAddr), 'SOL withdrawal requested')}
+                disabled={busy === 'payout' || !withdrawal.amount || !withdrawal.address.trim()}
+                onClick={() => act('payout', (t) => withdrawSol(t, solToLamports(withdrawal.amount), withdrawal.address), 'SOL withdrawal requested')}
               >
                 {busy === 'payout' ? <Loader2 className="w-4 h-4 animate-spin" /> : 'Withdraw'}
               </Button>
             </div>
-            <Input placeholder="Destination Solana address (base58)" value={withdrawAddr} onChange={(e) => setWithdrawAddr(e.target.value)} className="rounded-xl font-mono text-xs" />
+            <Input
+              placeholder="Destination Solana address (base58)"
+              value={withdrawal.address}
+              onChange={(e) => setWithdrawDraft({ ...withdrawal, address: e.target.value })}
+              className="rounded-xl font-mono text-xs"
+            />
           </CardContent>
         </Card>
       </div>

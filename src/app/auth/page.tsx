@@ -35,25 +35,27 @@ const authSchema = z.object({
 });
 
 function AuthPageContent() {
-  const router = useRouter();
   const searchParams = useSearchParams();
+  const code = searchParams.get('code') || '';
+  return <AuthForm key={code} urlCode={code} redirect={searchParams.get('redirect') || '/'} />;
+}
+
+function AuthForm({ urlCode, redirect }: { urlCode: string; redirect: string }) {
+  const router = useRouter();
   const { toast } = useToast();
   const auth = useAuth();
   const { user, isUserLoading } = useUser();
   const [isSubmitting, setIsSubmitting] = useState(false);
-  const [activeTab, setActiveTab] = useState("login");
+  const [activeTab, setActiveTab] = useState(urlCode ? 'signup' : 'login');
   const [needsInvite, setNeedsInvite] = useState(false);
   const [isCheckingProfile, setIsCheckingProfile] = useState(false);
   
-  const redirect = searchParams.get('redirect') || '/';
-  const urlCode = searchParams.get('code');
-
   const form = useForm<z.infer<typeof authSchema>>({
     resolver: zodResolver(authSchema),
     defaultValues: {
       email: "",
       password: "",
-      inviteCode: urlCode || "",
+      inviteCode: urlCode,
     },
   });
 
@@ -114,13 +116,6 @@ function AuthPageContent() {
       setIsSubmitting(false);
     }
   }
-
-  useEffect(() => {
-    if (urlCode) {
-      form.setValue('inviteCode', urlCode);
-      setActiveTab('signup');
-    }
-  }, [urlCode, form]);
 
   async function onForgotPassword() {
     const email = (form.getValues('email') || '').trim();

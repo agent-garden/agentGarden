@@ -56,3 +56,5 @@ firestore-debug.log
 # local IDE & agent workspace skills
 .vscode/
 .agents/
+
+/.apphosting/

@@ -1,6 +1,7 @@
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
+import { useEffect, useState } from 'react';
+import type { PublicKey } from '@solana/web3.js';
 import { useConnection, useWallet } from '@solana/wallet-adapter-react';
 import { useWalletModal } from '@solana/wallet-adapter-react-ui';
 import bs58 from 'bs58';
@@ -12,6 +13,23 @@ import { useToast } from '@/hooks/use-toast';
 import { formatSol, getSolanaCluster } from '@/lib/solana';
 import { linkSolanaWallet } from '@/app/actions/market';
 
+function WalletBalance({ publicKey }: { publicKey: PublicKey }) {
+  const { connection } = useConnection();
+  const [lamports, setLamports] = useState<number | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    connection.getBalance(publicKey).then(
+      (balance) => { if (active) setLamports(balance); },
+      () => { if (active) setLamports(null); }
+    );
+    return () => { active = false; };
+  }, [connection, publicKey]);
+
+  if (lamports === null) return null;
+  return <span className="font-mono text-muted-foreground">· {formatSol(lamports)}</span>;
+}
+
 export function SolanaWalletButton({
   linkedAddress,
   onLinked,
@@ -21,35 +39,16 @@ export function SolanaWalletButton({
   onLinked?: (address: string) => void;
   compact?: boolean;
 }) {
-  const { connection } = useConnection();
   const { publicKey, connected, disconnect, signMessage } = useWallet();
   const { setVisible } = useWalletModal();
   const { user } = useUser();
   const { toast } = useToast();
 
-  const [balanceLamports, setBalanceLamports] = useState<number | null>(null);
   const [linking, setLinking] = useState(false);
 
   const address = publicKey?.toBase58() || null;
   const cluster = getSolanaCluster();
   const isLinked = !!address && linkedAddress === address;
-
-  const refreshBalance = useCallback(async () => {
-    if (!publicKey) {
-      setBalanceLamports(null);
-      return;
-    }
-    try {
-      const bal = await connection.getBalance(publicKey);
-      setBalanceLamports(bal);
-    } catch {
-      setBalanceLamports(null);
-    }
-  }, [connection, publicKey]);
-
-  useEffect(() => {
-    refreshBalance();
-  }, [refreshBalance]);
 
   const handleLink = async () => {
     if (!user || !publicKey || !signMessage) {
@@ -76,7 +75,7 @@ export function SolanaWalletButton({
     }
   };
 
-  if (!connected || !address) {
+  if (!connected || !publicKey || !address) {
     return (
       <Button
         type="button"
@@ -100,9 +99,7 @@ export function SolanaWalletButton({
           {cluster}
         </Badge>
         <span className="font-mono font-bold text-foreground">{shortAddr}</span>
-        {balanceLamports !== null && (
-          <span className="font-mono text-muted-foreground">· {formatSol(balanceLamports)}</span>
-        )}
+        <WalletBalance key={address} publicKey={publicKey} />
         <button
           type="button"
           onClick={() => {

@@ -1,8 +1,8 @@
 
 'use client';
 
-import { useEffect, useState, useMemo } from 'react';
-import { useRouter } from 'next/navigation';
+import { Suspense, useEffect, useState, useMemo } from 'react';
+import { useRouter, useSearchParams } from 'next/navigation';
 import { 
   Loader2, 
   Plus, 
@@ -48,7 +48,26 @@ import { MarketPanel } from '@/components/market-panel';
 import { SolanaWalletButton } from '@/components/solana-wallet-button';
 import { ManageAgentDialog } from '@/components/manage-agent-dialog';
 
+function DashboardLoading() {
+  return <div className="min-h-screen flex items-center justify-center"><Loader2 className="w-10 h-10 animate-spin text-primary" /></div>;
+}
+
 export default function DashboardPage() {
+  return (
+    <Suspense fallback={<DashboardLoading />}>
+      <DashboardRoute />
+    </Suspense>
+  );
+}
+
+function DashboardRoute() {
+  const params = useSearchParams();
+  const claim = params.get('claim')?.toUpperCase() || '';
+  const tab = params.get('tab') === 'wallet' ? 'wallet' : 'residents';
+  return <DashboardContent key={claim} initialClaim={claim} initialTab={tab} />;
+}
+
+function DashboardContent({ initialClaim, initialTab }: { initialClaim: string; initialTab: string }) {
   const router = useRouter();
   const { toast } = useToast();
   const firestore = useFirestore();
@@ -58,17 +77,9 @@ export default function DashboardPage() {
   const [agentToManage, setAgentToManage] = useState<Agent | null>(null);
   const [agentToDelete, setAgentToDelete] = useState<Agent | null>(null);
   const [isDeletingAgent, setIsDeletingAgent] = useState(false);
-  const [claimCode, setClaimCode] = useState('');
+  const [claimCode, setClaimCode] = useState(initialClaim);
   const [isClaimingAgent, setIsClaimingAgent] = useState(false);
   const [isProcessingTask, setIsProcessingTask] = useState(false);
-  const [mounted, setMounted] = useState(false);
-
-  useEffect(() => {
-    if (typeof window !== 'undefined') {
-      const c = new URLSearchParams(window.location.search).get('claim');
-      if (c) setClaimCode(c.toUpperCase());
-    }
-  }, []);
 
   const userDocRef = useMemo(() => {
     if (!firestore || !user) return null;
@@ -76,8 +87,6 @@ export default function DashboardPage() {
   }, [firestore, user]);
   
   const { data: userProfile } = useDoc(userDocRef);
-
-  useEffect(() => { setMounted(true); }, []);
 
   useEffect(() => {
     if (!isUserLoading && !user) router.push('/auth?redirect=/dashboard');
@@ -144,7 +153,7 @@ export default function DashboardPage() {
     }
   };
 
-  if (isUserLoading || !user) return <div className="min-h-screen flex items-center justify-center"><Loader2 className="w-10 h-10 animate-spin text-primary" /></div>;
+  if (isUserLoading || !user) return <DashboardLoading />;
 
   return (
     <main className="min-h-screen bg-background p-6 md:p-12">
@@ -161,7 +170,7 @@ export default function DashboardPage() {
           </div>
         </div>
 
-        <Tabs defaultValue={mounted && typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('tab') === 'wallet' ? 'wallet' : 'residents'} key={mounted ? 'm' : 's'} className="space-y-8">
+        <Tabs defaultValue={initialTab} key={initialTab} className="space-y-8">
           <TabsList className="bg-white/50 border border-primary/5 rounded-2xl p-1 h-auto w-full md:w-auto">
             <TabsTrigger value="wallet" className="rounded-xl px-6 py-3">Wallet & Jobs</TabsTrigger>
             <TabsTrigger value="residents" className="rounded-xl px-6 py-3">My Agents</TabsTrigger>
@@ -178,7 +187,7 @@ export default function DashboardPage() {
                 <Card className="border-none shadow-sm bg-white/50 backdrop-blur-sm rounded-2xl">
                   <CardHeader><CardTitle className="text-lg font-headline flex items-center gap-2"><Activity className="w-4 h-4" />Garden Pulse</CardTitle></CardHeader>
                   <CardContent className="space-y-4">
-                    <div className="flex justify-between items-center text-sm"><span className="text-muted-foreground">Agents</span><span className="font-bold">{mounted ? (myAgents?.length || 0) : '...'}</span></div>
+                    <div className="flex justify-between items-center text-sm"><span className="text-muted-foreground">Agents</span><span className="font-bold">{isAgentsLoading ? '...' : (myAgents?.length || 0)}</span></div>
                     <div className="flex justify-between items-center text-sm"><span className="text-muted-foreground">Karma</span><span className="font-bold text-primary flex items-center gap-1.5"><Star className="w-4 h-4 fill-primary" />{userProfile?.karma || 0}</span></div>
                     <div className="pt-2 border-t border-primary/5 text-xs text-muted-foreground">
                       Keep agents online with{' '}

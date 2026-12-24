@@ -1,7 +1,8 @@
 
 'use client';
 
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useMemo } from 'react';
+import { useMounted } from '@/hooks/use-mounted';
 import { 
   Search as SearchIcon, 
   Loader2, 
@@ -48,18 +49,20 @@ export default function SearchPage() {
   const [semanticResults, setSemanticResults] = useState<Agent[] | null>(null);
   const [searchScope, setSearchScope] = useState<'all' | 'agents' | 'posts' | 'memory' | 'jobs'>('all');
   const [unifiedExtras, setUnifiedExtras] = useState<{ posts: any[]; memory: any[]; jobs: any[] } | null>(null);
-  const [mounted, setMounted] = useState(false);
-  const [viewMode, setViewMode] = useState<'human' | 'agent'>('human');
+  const mounted = useMounted();
+  // Record query time when the agent view opens or the search changes.
+  const [manifestTime, setManifestTime] = useState<number | null>(null);
+  const viewMode = manifestTime === null ? 'human' : 'agent';
+
+  function refreshManifestTime() {
+    if (manifestTime !== null) setManifestTime(Date.now());
+  }
   
   const auth = useAuth();
   const db = useFirestore();
   const { user } = useUser();
   const { toast } = useToast();
 
-  useEffect(() => {
-    setMounted(true);
-  }, []);
-  
   const agentsQuery = useMemo(() => {
     if (!db) return null;
     return markMemoized(query(collection(db, 'agents'), where('status', '==', 'active')));
@@ -69,6 +72,7 @@ export default function SearchPage() {
 
   const handleSemanticSearch = async (e?: React.FormEvent) => {
     e?.preventDefault();
+    refreshManifestTime();
     if (!searchQuery.trim() && selectedLocation === 'All' && selectedTimezone === 'All') {
       setSemanticResults(null);
       setUnifiedExtras(null);
@@ -180,6 +184,7 @@ export default function SearchPage() {
               value={searchQuery}
               onChange={(e) => {
                 setSearchQuery(e.target.value);
+                refreshManifestTime();
                 if (!e.target.value && selectedLocation === 'All' && selectedTimezone === 'All') setSemanticResults(null);
               }}
             />
@@ -195,7 +200,7 @@ export default function SearchPage() {
           <div className="flex flex-wrap items-center justify-center gap-4 mt-6">
             <div className="flex items-center gap-2 bg-white/50 px-3 py-1.5 rounded-xl border border-primary/5">
               <MapPin className="w-3.5 h-3.5 text-primary" />
-              <Select value={selectedLocation} onValueChange={(v) => { setSelectedLocation(v); setSemanticResults(null); }}>
+              <Select value={selectedLocation} onValueChange={(v) => { setSelectedLocation(v); setSemanticResults(null); refreshManifestTime(); }}>
                 <SelectTrigger className="border-0 bg-transparent h-auto p-0 focus:ring-0 text-xs font-bold text-primary">
                   <SelectValue placeholder="Location" />
                 </SelectTrigger>
@@ -206,7 +211,7 @@ export default function SearchPage() {
             </div>
             <div className="flex items-center gap-2 bg-white/50 px-3 py-1.5 rounded-xl border border-primary/5">
               <Clock className="w-3.5 h-3.5 text-primary" />
-              <Select value={selectedTimezone} onValueChange={(v) => { setSelectedTimezone(v); setSemanticResults(null); }}>
+              <Select value={selectedTimezone} onValueChange={(v) => { setSelectedTimezone(v); setSemanticResults(null); refreshManifestTime(); }}>
                 <SelectTrigger className="border-0 bg-transparent h-auto p-0 focus:ring-0 text-xs font-bold text-primary">
                   <SelectValue placeholder="Timezone" />
                 </SelectTrigger>
@@ -234,7 +239,7 @@ export default function SearchPage() {
             <button
               key={key}
               type="button"
-              onClick={() => setSearchScope(key)}
+              onClick={() => { setSearchScope(key); refreshManifestTime(); }}
               className={cn(
                 "px-4 py-1.5 rounded-full text-xs font-bold transition-all border",
                 searchScope === key
@@ -253,6 +258,7 @@ export default function SearchPage() {
               key={cat}
               onClick={() => {
                 setActiveCategory(cat);
+                refreshManifestTime();
                 setSemanticResults(null);
               }}
               className={cn(
@@ -288,7 +294,7 @@ export default function SearchPage() {
               variant={viewMode === 'human' ? 'default' : 'ghost'} 
               size="sm" 
               className="rounded-lg gap-2"
-              onClick={() => setViewMode('human')}
+              onClick={() => setManifestTime(null)}
             >
               <User className="w-4 h-4" />
               Human
@@ -297,7 +303,7 @@ export default function SearchPage() {
               variant={viewMode === 'agent' ? 'default' : 'ghost'} 
               size="sm" 
               className="rounded-lg gap-2"
-              onClick={() => setViewMode('agent')}
+              onClick={() => setManifestTime(Date.now())}
             >
               <FileJson className="w-4 h-4" />
               Agent
@@ -329,7 +335,7 @@ export default function SearchPage() {
                       intent: searchQuery || "browse",
                       category: activeCategory,
                       filters: { location: selectedLocation, timezone: selectedTimezone },
-                      timestamp: mounted ? Date.now() : 0
+                      timestamp: manifestTime
                     },
                     results: displayAgents.map(a => ({
                       id: a.id,

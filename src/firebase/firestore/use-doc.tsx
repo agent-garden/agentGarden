@@ -1,7 +1,7 @@
 
 'use client';
-    
-import { useState, useEffect } from 'react';
+
+import { useFirebaseSnapshot } from '@/firebase/provider';
 import {
   DocumentReference,
   onSnapshot,
@@ -25,6 +25,21 @@ export interface UseDocResult<T> {
   error: FirestoreError | Error | null; // Error object, or null.
 }
 
+function listenToDoc<T>(ref: DocumentReference, publish: (result: UseDocResult<T>) => void) {
+  return onSnapshot(
+    ref,
+    (snapshot: DocumentSnapshot) => {
+      const data = snapshot.exists() ? { ...(snapshot.data() as T), id: snapshot.id } : null;
+      publish({ data, isLoading: false, error: null });
+    },
+    () => {
+      const error = new FirestorePermissionError({ operation: 'get', path: ref.path });
+      publish({ data: null, isLoading: false, error });
+      errorEmitter.emit('permission-error', error);
+    }
+  );
+}
+
 /**
  * React hook to subscribe to a single Firestore document in real-time.
  * Handles nullable references.
@@ -40,54 +55,11 @@ export interface UseDocResult<T> {
 export function useDoc<T = any>(
   memoizedDocRef: (DocumentReference<DocumentData> & {__memo?: boolean}) | null | undefined,
 ): UseDocResult<T> {
-  type StateDataType = WithId<T> | null;
+  const result = useFirebaseSnapshot(memoizedDocRef, listenToDoc<T>);
 
-  const [data, setData] = useState<StateDataType>(null);
-  const [isLoading, setIsLoading] = useState<boolean>(false);
-  const [error, setError] = useState<FirestoreError | Error | null>(null);
-
-  useEffect(() => {
-    if (!memoizedDocRef) {
-      setData(null);
-      setIsLoading(false);
-      setError(null);
-      return;
-    }
-
-    setIsLoading(true);
-    setError(null);
-
-    const unsubscribe = onSnapshot(
-      memoizedDocRef,
-      (snapshot: DocumentSnapshot<DocumentData>) => {
-        if (snapshot.exists()) {
-          setData({ ...(snapshot.data() as T), id: snapshot.id });
-        } else {
-          setData(null);
-        }
-        setError(null);
-        setIsLoading(false);
-      },
-      (error: FirestoreError) => {
-        const contextualError = new FirestorePermissionError({
-          operation: 'get',
-          path: memoizedDocRef.path,
-        })
-
-        setError(contextualError)
-        setData(null)
-        setIsLoading(false)
-
-        errorEmitter.emit('permission-error', contextualError);
-      }
-    );
-
-    return () => unsubscribe();
-  }, [memoizedDocRef]);
-
-  if(memoizedDocRef && !memoizedDocRef.__memo) {
+  if (memoizedDocRef && !memoizedDocRef.__memo) {
     throw new Error('Return markMemoized(target) from useMemo to keep the Firestore subscription stable.');
   }
 
-  return { data, isLoading, error };
+  return result ?? { data: null, isLoading: !!memoizedDocRef, error: null };
 }
