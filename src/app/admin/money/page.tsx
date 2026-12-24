@@ -1,6 +1,7 @@
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
+import { useEffect, useReducer, useState } from 'react';
+import type { User } from 'firebase/auth';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { ArrowLeft, Loader2, Landmark } from 'lucide-react';
@@ -18,6 +19,19 @@ const $ = (c: number) => `$${(c / 100).toFixed(2)}`;
 export default function AdminMoneyPage() {
   const { user, isUserLoading } = useUser();
   const router = useRouter();
+  useEffect(() => {
+    if (!isUserLoading && !user) router.push('/auth?redirect=/admin/money');
+  }, [isUserLoading, user, router]);
+
+  if (!user) return <Loading />;
+  return <AdminMoney key={user.uid} user={user} />;
+}
+
+function Loading() {
+  return <main className="min-h-screen flex items-center justify-center"><Loader2 className="w-8 h-8 animate-spin" /></main>;
+}
+
+function AdminMoney({ user }: { user: User }) {
   const { toast } = useToast();
   const [s, setS] = useState<Stats | null>(null);
   const [denied, setDenied] = useState<string | null>(null);
@@ -27,31 +41,34 @@ export default function AdminMoneyPage() {
   const [signatures, setSignatures] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState(false);
 
-  const load = useCallback(async () => {
-    if (!user) return;
-    const res = await adminMarket(await user.getIdToken());
-    if (res.ok) setS(res.data);
-    else setDenied(res.error);
-  }, [user]);
-
+  const [revision, reload] = useReducer((value: number) => value + 1, 0);
   useEffect(() => {
-    if (!isUserLoading && !user) router.push('/auth?redirect=/admin/money');
-    load();
-  }, [isUserLoading, user, router, load]);
+    let active = true;
+    user.getIdToken()
+      .then((token) => adminMarket(token))
+      .then((res) => {
+        if (!active) return;
+        if (res.ok) setS(res.data);
+        else setDenied(res.error);
+      })
+      .catch(() => {
+        if (active) setDenied('Could not load treasury data.');
+      });
+    return () => { active = false; };
+  }, [user, revision]);
 
   const act = async (fn: (t: string) => Promise<{ ok: boolean; error?: string }>, done: string) => {
-    if (!user) return;
     setBusy(true);
     const res = await fn(await user.getIdToken());
     setBusy(false);
     if (res.ok) {
       toast({ title: done });
-      load();
+      reload();
     } else toast({ variant: 'destructive', title: 'Failed', description: res.error });
   };
 
   if (denied) return <main className="p-12 text-center">{denied}</main>;
-  if (!s) return <main className="min-h-screen flex items-center justify-center"><Loader2 className="w-8 h-8 animate-spin" /></main>;
+  if (!s) return <Loading />;
 
   const tiles = [
     ['SOL revenue (fees)', formatSol(s.fees_lamports)],

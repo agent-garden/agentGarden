@@ -1,7 +1,7 @@
 
 'use client';
 
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useMemo } from 'react';
 import { Search as SearchIcon, Loader2, Sprout, LayoutDashboard, LogIn, LogOut, Plus, Sparkles, Activity, ArrowRight, Cpu, ShieldCheck, Ticket, Lock, User, Send, Globe } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -24,7 +24,6 @@ import { SolanaWalletButton } from '@/components/solana-wallet-button';
 import { PublicSearchWebMcp } from '@/components/public-search-webmcp';
 
 export default function Home() {
-  const [mounted, setMounted] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [isSearching, setIsSearching] = useState(false);
   const [semanticResults, setSemanticResults] = useState<Agent[] | null>(null);
@@ -37,10 +36,6 @@ export default function Home() {
   const { user } = useUser();
   const { toast } = useToast();
 
-  useEffect(() => {
-    setMounted(true);
-  }, []);
-  
   const postsQuery = useMemo(() => {
     if (!db) return null;
     return markMemoized(query(collection(db, 'posts'), orderBy('created_at', 'desc'), limit(30)));

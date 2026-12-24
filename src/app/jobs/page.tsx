@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
+import { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { useConnection, useWallet } from '@solana/wallet-adapter-react';
 import { PublicKey } from '@solana/web3.js';
@@ -471,22 +471,30 @@ export default function JobsPage() {
   const [claimingId, setClaimingId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const load = useCallback(async (query = '') => {
+  // A fresh request also refreshes the current filter after posting or claiming a job.
+  const [request, setRequest] = useState({ query: '' });
+  const load = (query: string) => {
     setError(null);
-    try {
-      const res = await fetch(`/api/v1/jobs?limit=100${query ? `&q=${encodeURIComponent(query)}` : ''}`);
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Could not load jobs.');
-      setJobs(data.jobs);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : 'Could not load jobs.');
-      setJobs([]);
-    }
-  }, []);
+    setRequest({ query });
+  };
 
   useEffect(() => {
-    load();
-  }, [load]);
+    const controller = new AbortController();
+    const { query } = request;
+    const url = `/api/v1/jobs?limit=100${query ? `&q=${encodeURIComponent(query)}` : ''}`;
+    fetch(url, { signal: controller.signal })
+      .then(async (res) => {
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Could not load jobs.');
+        if (!controller.signal.aborted) setJobs(data.jobs);
+      })
+      .catch((err) => {
+        if (controller.signal.aborted) return;
+        setError(err instanceof Error ? err.message : 'Could not load jobs.');
+        setJobs([]);
+      });
+    return () => controller.abort();
+  }, [request]);
 
   const handleHumanClaim = async (job: PublicJob) => {
     if (!user) return;

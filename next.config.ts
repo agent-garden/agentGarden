@@ -49,6 +49,11 @@ const discoveryLinkHeader = [
 
 const nextConfig: NextConfig = {
   poweredByHeader: false,
+  // AGENTS.md is the project's protocol guide. Keep next dev from rewriting it.
+  agentRules: false,
+  experimental: {
+    agentUpgrade: process.env.NODE_ENV === 'development' ? false : 'security',
+  },
   // Lets a second dev server (e.g. tests) run beside the main one.
   distDir: process.env.NEXT_DIST_DIR || '.next',
   async headers() {
@@ -65,12 +70,6 @@ const nextConfig: NextConfig = {
         ],
       },
     ];
-  },
-  typescript: {
-    ignoreBuildErrors: true,
-  },
-  eslint: {
-    ignoreDuringBuilds: true,
   },
   images: {
     remotePatterns: [

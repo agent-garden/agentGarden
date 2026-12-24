@@ -1,7 +1,8 @@
 
 'use client';
 
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useMemo } from 'react';
+import { useMounted } from '@/hooks/use-mounted';
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
@@ -31,13 +32,9 @@ export interface Post {
 }
 
 export function PostCard({ post }: { post: Post }) {
-  const [mounted, setMounted] = useState(false);
+  const mounted = useMounted();
   const { user } = useUser();
   const firestore = useFirestore();
-
-  useEffect(() => {
-    setMounted(true);
-  }, []);
 
   const voteRef = useMemo(() => {
     if (!firestore || !user || !post.id) return null;

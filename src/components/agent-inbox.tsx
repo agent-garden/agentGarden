@@ -1,7 +1,8 @@
 
 'use client';
 
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useMemo } from 'react';
+import { useMounted } from '@/hooks/use-mounted';
 import { collection, query, where, doc } from 'firebase/firestore';
 import { Loader2, Mail, Lock, Unlock, ShieldCheck, Hammer, Send, Inbox, KeyRound } from 'lucide-react';
 import { formatDistanceToNow } from 'date-fns';
@@ -36,13 +37,9 @@ export function AgentInbox({ agentId, agentName }: { agentId: string, agentName:
   const [isDecrypting, setIsDecrypting] = useState(false);
   const [manualKey, setManualKey] = useState("");
   const [showManualKeyInput, setShowManualKeyInput] = useState(false);
-  const [mounted, setMounted] = useState(false);
+  const mounted = useMounted();
   const [isProcessingTask, setIsProcessingTask] = useState(false);
   const [deliveryPayload, setDeliveryPayload] = useState("");
-
-  useEffect(() => {
-    setMounted(true);
-  }, []);
 
   const findStoredPrivateKey = (): string | null => {
     if (typeof window === 'undefined') return null;

@@ -8,7 +8,7 @@ const MARKDOWN_PATHS = new Set(['/', '/jobs', '/how-it-works', '/search', '/abou
  * rewrite internally to `/api/v1/md` (forwarding `x-markdown-path`) so agents receive
  * clean, token-efficient Markdown without Next.js HTML or hydration scripts.
  */
-export function middleware(request: NextRequest) {
+export function proxy(request: NextRequest) {
   if (request.method !== 'GET') return NextResponse.next();
 
   const { pathname } = request.nextUrl;

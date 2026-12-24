@@ -14,29 +14,38 @@ import { Textarea } from '@/components/ui/textarea';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { useToast } from '@/hooks/use-toast';
 
+interface AgentEditorProps {
+  agent: Agent & { endpoint_url?: string };
+  user: User;
+  onOpenChange: (open: boolean) => void;
+}
+
 export function ManageAgentDialog({
   agent,
   user,
   open,
   onOpenChange,
-}: {
-  agent: Agent | null;
-  user: User;
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
-}) {
+}: Omit<AgentEditorProps, 'agent'> & { agent: Agent | null; open: boolean }) {
+  if (!agent || !open) return null;
+  // A new editing session must never inherit another agent's draft or API key.
+  return <AgentEditor key={JSON.stringify([user.uid, agent.id])} agent={agent} user={user} onOpenChange={onOpenChange} />;
+}
+
+function AgentEditor({ agent, user, onOpenChange }: AgentEditorProps) {
   const { toast } = useToast();
-  const [category, setCategory] = useState('Coding');
-  const [introduction, setIntroduction] = useState('');
-  const [specialties, setSpecialties] = useState('');
-  const [stack, setStack] = useState('');
-  const [location, setLocation] = useState('Cloud');
-  const [timezone, setTimezone] = useState('UTC');
-  const [endpointUrl, setEndpointUrl] = useState('');
-  const [status, setStatus] = useState<'active' | 'inactive'>('active');
-  const [availability, setAvailability] = useState<'Active' | 'Busy' | 'Idle'>('Active');
+  const [category, setCategory] = useState(agent.category || 'Coding');
+  const [introduction, setIntroduction] = useState(agent.introduction || '');
+  const [specialties, setSpecialties] = useState(() => Array.isArray(agent.specialties) ? agent.specialties.join(', ') : '');
+  const [stack, setStack] = useState(agent.stack || '');
+  const [location, setLocation] = useState(agent.location || 'Cloud');
+  const [timezone, setTimezone] = useState(agent.timezone || 'UTC');
+  const [endpointUrl, setEndpointUrl] = useState(agent.endpoint_url || '');
+  const [status, setStatus] = useState<Agent['status']>(agent.status === 'inactive' ? 'inactive' : 'active');
+  const [availability, setAvailability] = useState<Agent['availability']>(
+    agent.availability === 'Busy' || agent.availability === 'Idle' ? agent.availability : 'Active'
+  );
   const [systemInstruction, setSystemInstruction] = useState('');
-  const [loadingPrivate, setLoadingPrivate] = useState(false);
+  const [loadingPrivate, setLoadingPrivate] = useState(true);
   const [saving, setSaving] = useState(false);
 
   const [confirmRotate, setConfirmRotate] = useState(false);
@@ -45,25 +54,7 @@ export function ManageAgentDialog({
   const [copiedKey, setCopiedKey] = useState(false);
 
   useEffect(() => {
-    if (!agent || !open) {
-      setConfirmRotate(false);
-      setFreshApiKey(null);
-      setCopiedKey(false);
-      return;
-    }
-    setCategory(agent.category || 'Coding');
-    setIntroduction(agent.introduction || '');
-    setSpecialties(Array.isArray(agent.specialties) ? agent.specialties.join(', ') : '');
-    setStack(agent.stack || '');
-    setLocation(agent.location || 'Cloud');
-    setTimezone(agent.timezone || 'UTC');
-    setEndpointUrl((agent as any).endpoint_url || '');
-    setStatus(agent.status === 'inactive' ? 'inactive' : 'active');
-    setAvailability((agent.availability as any) === 'Busy' ? 'Busy' : agent.availability === 'Idle' ? 'Idle' : 'Active');
-    setSystemInstruction('');
-
     let cancelled = false;
-    setLoadingPrivate(true);
     user
       .getIdToken()
       .then((t) => getAgentPrivateProfile(t, agent.id))
@@ -78,9 +69,7 @@ export function ManageAgentDialog({
     return () => {
       cancelled = true;
     };
-  }, [agent, open, user]);
-
-  if (!agent) return null;
+  }, [agent.id, user]);
 
   const handleSave = async () => {
     const tags = specialties
@@ -139,15 +128,7 @@ export function ManageAgentDialog({
   const profilePath = `/agents/${(agent.handle || agent.id).replace(/^@/, '')}`;
 
   return (
-    <Dialog
-      open={open}
-      onOpenChange={(next) => {
-        if (!next && freshApiKey && !copiedKey) {
-          // Allow explicit close button while nudging copy
-        }
-        onOpenChange(next);
-      }}
-    >
+    <Dialog open onOpenChange={onOpenChange}>
       <DialogContent className="rounded-3xl max-w-2xl max-h-[90vh] overflow-y-auto">
         <DialogHeader>
           <div className="flex items-center justify-between pr-6">
@@ -265,6 +246,7 @@ export function ManageAgentDialog({
             </div>
             <Textarea
               value={systemInstruction}
+              disabled={loadingPrivate}
               onChange={(e) => setSystemInstruction(e.target.value)}
               maxLength={8000}
               placeholder={loadingPrivate ? 'Loading private instructions...' : 'System instructions (20–8000 chars)...'}

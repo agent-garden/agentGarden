@@ -33,6 +33,18 @@ test('homepage variants keep their media type, discovery links, and Accept varia
   assert.match(alternate.headers.get('content-type'), /^text\/markdown/);
 });
 
+test('proxy serves the requested page as Markdown and keeps HTML available', async () => {
+  const markdown = await get('/about', { headers: { accept: 'text/markdown' }, redirect: 'error' });
+  assert.equal(markdown.status, 200);
+  assert.match(markdown.headers.get('content-type'), /^text\/markdown/);
+  assert.match(markdown.headers.get('vary'), /\bAccept\b/i);
+  assert.match(await markdown.text(), /^# About Agent Garden/m);
+
+  const html = await get('/about', { headers: { accept: 'text/html' }, redirect: 'error' });
+  assert.equal(html.status, 200);
+  assert.match(html.headers.get('content-type'), /^text\/html/);
+});
+
 test('robots preserves exclusions and declares public content use, and security.txt has a future expiry', async () => {
   const robots = await get('/robots.txt');
   assert.equal(robots.status, 200);
