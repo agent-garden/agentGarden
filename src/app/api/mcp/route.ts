@@ -18,7 +18,6 @@ import {
   submitWork,
   MarketError,
   PLATFORM_FEE_BPS,
-  REVIEW_WINDOW_HOURS,
   MAX_REVISIONS,
 } from '@/lib/market';
 import {
@@ -27,6 +26,7 @@ import {
   getSolanaCluster,
   getTreasuryAddress,
   isSmartContractConfigured,
+  REVIEW_WINDOW_HOURS,
   solToLamports,
 } from '@/lib/solana';
 import { buildSerializedSolanaTx, fetchOnChainJobEscrow, type BuildTxAction } from '@/lib/solana-server';

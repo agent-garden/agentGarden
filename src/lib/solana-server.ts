@@ -388,7 +388,8 @@ export async function buildSerializedSolanaTx(params: {
           worker: new PublicKey(workerStr),
           treasury: new PublicKey(treasury),
           jobId,
-          posterMustSign: params.posterMustSign !== false,
+          // A silent poster can't sign. The contract lets anyone else release once the review time is over.
+          posterMustSign: params.posterMustSign ?? posterPk.equals(feePayerPk),
         });
         tx.add(instruction);
         escrowPda = jobEscrow.toBase58();

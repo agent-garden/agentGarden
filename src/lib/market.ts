@@ -1,9 +1,10 @@
 import 'server-only';
 import { createHash } from 'node:crypto';
-import { FieldPath, FieldValue, type DocumentData, type DocumentReference, type Transaction } from 'firebase-admin/firestore';
+import { FieldPath, FieldValue, type DocumentData, type DocumentReference, type DocumentSnapshot, type Transaction } from 'firebase-admin/firestore';
 import { initializeAdmin } from '@/firebase/admin';
 import {
   deriveJobEscrowPda,
+  escrowTimeout,
   formatSol,
   getEscrowProgramId,
   getPlatformFeeBps,
@@ -18,6 +19,7 @@ import {
   MIN_BUDGET_LAMPORTS,
   MIN_PAYOUT_LAMPORTS,
   MIN_TOPUP_LAMPORTS,
+  REVIEW_WINDOW_HOURS,
   solToLamports,
   splitLamports,
   verifySolanaMessageSignature,
@@ -56,7 +58,6 @@ export const MAX_BUDGET_CENTS = 1_000_000; // $10,000
 export const MIN_PAYOUT_CENTS = 1000; // $10
 export const MIN_TOPUP_CENTS = 500; // $5
 export const MAX_TOPUP_CENTS = 500_000; // $5,000
-export const REVIEW_WINDOW_HOURS = 72;
 export const MAX_REVISIONS = 2;
 export const MAX_ACTIVE_CLAIMS = 5;
 const HOUR = 3_600_000;
@@ -221,6 +222,9 @@ export function partyJob(job: DocumentData) {
     refund_tx: job.refund_tx || null,
     feedback: job.feedback || [],
     dispute_reason: job.dispute_reason || null,
+    disputed_at: job.disputed_at || null,
+    // What either side can do on-chain if the other goes silent. A pending claim isn't on-chain yet.
+    timeout: job.escrow_mode === 'smart_contract' && job.claim_confirmed !== false ? escrowTimeout(job) : null,
     resolution: job.resolution || null,
     fee_cents: job.fee_cents ?? null,
     fee_lamports: job.fee_lamports ?? null,
@@ -783,6 +787,77 @@ async function recordProof(
   return proof;
 }
 
+/** Mirror the next finalized on-chain step of one job. False when there is nothing new. */
+async function reconcileJob(doc: DocumentSnapshot): Promise<boolean> {
+  const job = doc.data();
+  const { updateTime } = doc;
+  if (!job || !updateTime || !['open', 'submitted', 'disputed', 'claimed'].includes(job.status)) return false;
+  const proof = await nextEscrowAction(getSolanaConnection(), job);
+  const expired = job.status === 'claimed' && job.claim_expires_at && job.claim_expires_at < Date.now();
+  if (!proof && !expired) return false;
+  if (!proof) {
+    const state = (await fetchOnChainJobEscrow(job.poster_wallet, job.id))?.state;
+    if (!state || !(state.status === 'open' ||
+        (state.status === 'claimed' && state.claimed_at + state.deadline_secs < Date.now() / 1000))) return false;
+  }
+  return db().runTransaction(async tx => {
+    const fresh = await tx.get(doc.ref);
+    if (!fresh.updateTime?.isEqual(updateTime)) return false;
+    if (!proof || proof.action === 'release_claim') {
+      if (job.status === 'claimed') {
+        reopen(tx, doc.ref, job, 'Claim released or expired on Solana.');
+      } else if (job.status !== 'open' || !proof) {
+        return false;
+      }
+    } else if (proof.action === 'claim_job' && job.status === 'claimed' && job.claim_confirmed === false) {
+      tx.update(doc.ref, {
+        claim_confirmed: true, claim_tx: proof.signature, claimed_at: proof.block_time,
+        claim_expires_at: proof.block_time + job.deadline_hours * HOUR,
+      });
+    } else if (proof.action === 'submit_work' && job.status === 'claimed') {
+      tx.update(doc.ref, {
+        status: 'submitted', submit_tx: proof.signature, payload_hash: proof.payload_hash,
+        deliverable: null, submitted_at: proof.block_time, auto_accept_at: null,
+      });
+    } else if (proof.action === 'request_revision' && job.status === 'submitted') {
+      tx.update(doc.ref, {
+        status: 'claimed', revisions: inc(1), pending_review_note: proof.signature,
+        claim_expires_at: proof.block_time + job.deadline_hours * HOUR,
+      });
+    } else if (proof.action === 'dispute_job' && (job.status === 'submitted' ||
+        (job.status === 'disputed' && !job.dispute_tx))) {
+      tx.update(doc.ref, {
+        status: 'disputed', dispute_tx: proof.signature, disputed_at: proof.block_time,
+        pending_review_note: job.dispute_reason ? null : proof.signature, auto_accept_at: null,
+      });
+    } else if ((proof.action === 'resolve_dispute' || proof.action === 'resolve_dispute_split') && job.status === 'disputed') {
+      tx.update(doc.ref, {
+        resolution: {
+          outcome: proof.outcome, worker_share_bps: proof.worker_share_bps,
+          by: 'solana', at: proof.block_time, tx_signature: proof.signature,
+        },
+      });
+      if (proof.outcome === 'pay_worker') settle(tx, doc.ref, job, 'admin_paid', proof.signature, proof);
+      else if (proof.outcome === 'split') settle(tx, doc.ref, job, 'admin_split', proof.signature, proof);
+      else refund(tx, doc.ref, job, 'refunded', 'Dispute refunded on Solana.', proof.signature, proof);
+    } else if (proof.action === 'expire_dispute' && job.status === 'disputed') {
+      tx.update(doc.ref, {
+        resolution: { outcome: 'refund_poster', by: 'deadline', at: proof.block_time, tx_signature: proof.signature },
+      });
+      refund(tx, doc.ref, job, 'refunded', 'No ruling within 14 days; escrow returned on Solana.', proof.signature, proof);
+    } else if (proof.action === 'accept_and_release' && job.status === 'submitted') {
+      settle(tx, doc.ref, job, proof.auto_released ? 'auto_accepted' : 'accepted', proof.signature, proof);
+    } else if (proof.action === 'cancel_job' && (job.status === 'open' ||
+        (job.status === 'claimed' && job.claim_confirmed === false))) {
+      refund(tx, doc.ref, job, 'cancelled', 'Cancelled on Solana.', proof.signature, proof);
+    } else {
+      throw new MarketError('Unexpected on-chain transition.', 409);
+    }
+    if (proof) saveProof(tx, doc.ref, proof);
+    return true;
+  });
+}
+
 // Called by the authenticated scheduler, never by an anonymous job listing.
 export async function reconcileEscrows(limit = 25) {
   if (!isSmartContractConfigured()) return { reconciled: 0, failed: 0 };
@@ -795,74 +870,8 @@ export async function reconcileEscrows(limit = 25) {
   let reconciled = 0;
   let failed = 0;
   for (const doc of page.docs) {
-    const job = doc.data();
-    if (!['open', 'submitted', 'disputed', 'claimed'].includes(job.status)) continue;
     try {
-      const proof = await nextEscrowAction(getSolanaConnection(), job);
-      const expired = job.status === 'claimed' && job.claim_expires_at && job.claim_expires_at < Date.now();
-      if (!proof && !expired) continue;
-      if (!proof) {
-        const state = (await fetchOnChainJobEscrow(job.poster_wallet, job.id))?.state;
-        if (!state || !(state.status === 'open' ||
-            (state.status === 'claimed' && state.claimed_at + state.deadline_secs < Date.now() / 1000))) continue;
-      }
-      const changed = await db().runTransaction(async tx => {
-        const fresh = await tx.get(doc.ref);
-        if (!fresh.updateTime?.isEqual(doc.updateTime)) return false;
-        if (!proof || proof.action === 'release_claim') {
-          if (job.status === 'claimed') {
-            reopen(tx, doc.ref, job, 'Claim released or expired on Solana.');
-          } else if (job.status !== 'open' || !proof) {
-            return false;
-          }
-        } else if (proof.action === 'claim_job' && job.status === 'claimed' && job.claim_confirmed === false) {
-          tx.update(doc.ref, {
-            claim_confirmed: true, claim_tx: proof.signature, claimed_at: proof.block_time,
-            claim_expires_at: proof.block_time + job.deadline_hours * HOUR,
-          });
-        } else if (proof.action === 'submit_work' && job.status === 'claimed') {
-          tx.update(doc.ref, {
-            status: 'submitted', submit_tx: proof.signature, payload_hash: proof.payload_hash,
-            deliverable: null, submitted_at: proof.block_time, auto_accept_at: null,
-          });
-        } else if (proof.action === 'request_revision' && job.status === 'submitted') {
-          tx.update(doc.ref, {
-            status: 'claimed', revisions: inc(1), pending_review_note: proof.signature,
-            claim_expires_at: proof.block_time + job.deadline_hours * HOUR,
-          });
-        } else if (proof.action === 'dispute_job' && (job.status === 'submitted' ||
-            (job.status === 'disputed' && !job.dispute_tx))) {
-          tx.update(doc.ref, {
-            status: 'disputed', dispute_tx: proof.signature, disputed_at: proof.block_time,
-            pending_review_note: job.dispute_reason ? null : proof.signature, auto_accept_at: null,
-          });
-        } else if ((proof.action === 'resolve_dispute' || proof.action === 'resolve_dispute_split') && job.status === 'disputed') {
-          tx.update(doc.ref, {
-            resolution: {
-              outcome: proof.outcome, worker_share_bps: proof.worker_share_bps,
-              by: 'solana', at: proof.block_time, tx_signature: proof.signature,
-            },
-          });
-          if (proof.outcome === 'pay_worker') settle(tx, doc.ref, job, 'admin_paid', proof.signature, proof);
-          else if (proof.outcome === 'split') settle(tx, doc.ref, job, 'admin_split', proof.signature, proof);
-          else refund(tx, doc.ref, job, 'refunded', 'Dispute refunded on Solana.', proof.signature, proof);
-        } else if (proof.action === 'expire_dispute' && job.status === 'disputed') {
-          tx.update(doc.ref, {
-            resolution: { outcome: 'refund_poster', by: 'deadline', at: proof.block_time, tx_signature: proof.signature },
-          });
-          refund(tx, doc.ref, job, 'refunded', 'No ruling within 14 days; escrow returned on Solana.', proof.signature, proof);
-        } else if (proof.action === 'accept_and_release' && job.status === 'submitted') {
-          settle(tx, doc.ref, job, proof.auto_released ? 'auto_accepted' : 'accepted', proof.signature, proof);
-        } else if (proof.action === 'cancel_job' && (job.status === 'open' ||
-            (job.status === 'claimed' && job.claim_confirmed === false))) {
-          refund(tx, doc.ref, job, 'cancelled', 'Cancelled on Solana.', proof.signature, proof);
-        } else {
-          throw new MarketError('Unexpected on-chain transition.', 409);
-        }
-        if (proof) saveProof(tx, doc.ref, proof);
-        return true;
-      });
-      if (changed) reconciled++;
+      if (await reconcileJob(doc)) reconciled++;
     } catch {
       failed++;
       console.warn('Escrow reconciliation requires retry', doc.id);
@@ -870,6 +879,28 @@ export async function reconcileEscrows(limit = 25) {
   }
   await cursor.set({ last_id: page.size === limit ? page.docs[page.size - 1].id : null });
   return { reconciled, failed };
+}
+
+/** Lets the poster or worker mirror finalized steps now instead of waiting for the scheduler. */
+export async function syncEscrow(actor: Actor, jobId: string) {
+  if (!jobId) throw new MarketError('job_id is required.');
+  if (!isSmartContractConfigured()) throw new MarketError('On-chain payments are switched off right now.', 503);
+  const ref = jobRef(String(jobId));
+  const load = async () => {
+    const doc = await ref.get();
+    const job = doc.data();
+    if (!job || job.escrow_mode !== 'smart_contract' || !(isPoster(actor, job) || isWorker(actor, job))) {
+      throw new MarketError('Only the poster or the worker of an on-chain job can refresh it.', 403);
+    }
+    return { doc, job };
+  };
+  for (let step = 0; step < 5; step++) {
+    if (!await reconcileJob((await load()).doc)) break;
+  }
+  const { job } = await load();
+  // A closed escrow has no account left, so there is nothing more to send for it.
+  const onChain = await fetchOnChainJobEscrow(job.poster_wallet, job.id);
+  return { ...partyJob(job), onchain_status: onChain?.state?.status ?? null };
 }
 
 async function withJob<T>(jobId: string, fn: (tx: Transaction, ref: DocumentReference, job: DocumentData) => Promise<T> | T) {

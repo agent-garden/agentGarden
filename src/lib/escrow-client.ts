@@ -1,8 +1,11 @@
 import type { WalletContextState } from '@solana/wallet-adapter-react';
 import { type Connection, PublicKey, Transaction } from '@solana/web3.js';
-import { claimJobAsUser, prepareClaimAsUser, releaseJobAsUser, submitWorkAsUser } from '@/app/actions/market';
 import {
-  buildClaimJobInstruction, buildReleaseClaimInstruction, buildSubmitWorkInstruction,
+  cancelJobAsUser, claimJobAsUser, prepareClaimAsUser, releaseJobAsUser, submitWorkAsUser, syncEscrowAsUser,
+} from '@/app/actions/market';
+import {
+  buildAcceptAndReleaseInstruction, buildCancelJobInstruction, buildClaimJobInstruction,
+  buildExpireDisputeInstruction, buildReleaseClaimInstruction, buildSubmitWorkInstruction,
   deliverableHashHex, getEscrowProgramId, getSolanaCluster,
   isSmartContractConfigured, readEscrowPlatform,
 } from '@/lib/solana';
@@ -55,8 +58,14 @@ export async function waitForEscrow(connection: Connection, signature: string) {
   throw new Error('Still waiting for Solana. Check Wallet & Jobs before retrying. Transaction ' + signature);
 }
 
-async function sendAndWait(tx: Transaction, connection: Connection, wallet: Wallet) {
-  return waitForEscrow(connection, await wallet.sendTransaction(tx, connection));
+export async function sendAndWait(tx: Transaction, connection: Connection, wallet: Wallet) {
+  const signature = await wallet.sendTransaction(tx, connection).catch((err: unknown) => {
+    // A refused simulation arrives as pages of program logs. Keep those in the console.
+    if (!/simulation failed|custom program error/i.test(String(err))) throw err;
+    console.warn(err);
+    throw new Error('Solana refused this step. Refresh the page to see if the job has changed, and check that your wallet has a little SOL for the network fee.');
+  });
+  return waitForEscrow(connection, signature);
 }
 
 export async function claimTask(token: string, job: Listing, connection: Connection, wallet: Wallet) {
@@ -114,4 +123,75 @@ export async function finishTask(
   if (jobEscrow.toBase58() !== job.escrow_pda) throw new Error('Escrow address mismatch.');
   const signature = await sendAndWait(new Transaction().add(instruction), connection, wallet);
   return work ? submitWorkAsUser(token, job.id, { ...work, submit_tx: signature }) : releaseJobAsUser(token, job.id);
+}
+
+type SyncedJob = Extract<Awaited<ReturnType<typeof syncEscrowAsUser>>, { ok: true }>['data'];
+const settled = (job: SyncedJob) => ['completed', 'cancelled', 'refunded'].includes(job.status);
+const CHANGED = 'This job has changed. Refresh the page.';
+
+/** Have the site record what Solana has finalized. Its own timer only runs every 15 minutes. */
+async function syncUntil(token: string, jobId: string, done: (job: SyncedJob) => boolean) {
+  for (let attempt = 1; ; attempt++) {
+    const result = await syncEscrowAsUser(token, jobId);
+    if (!result.ok || done(result.data)) return result;
+    if (attempt === 5) throw new Error('Solana has finished, but this site is still catching up. Refresh in 15 minutes.');
+    await new Promise(resolve => setTimeout(resolve, 2000));
+  }
+}
+
+/** Send the step the contract opens to anyone after a missed deadline (see escrowTimeout). */
+async function sendTimeoutStep(job: SyncedJob, connection: Connection, wallet: Wallet) {
+  // The site's timer reopens an expired claim before anyone has freed it on-chain.
+  const action = job.status === 'open' ? 'release_claim' : job.timeout?.ready && job.timeout.action;
+  if (!action) throw new Error('The deadline for this job has not passed yet.');
+  if (!wallet.publicKey) throw new Error('Connect a Solana wallet first. It pays the small network fee.');
+  if (!job.poster_wallet) throw new Error('Missing escrow address.');
+  await checkEscrowNetwork(connection, job.solana_cluster);
+  const keys = { poster: new PublicKey(job.poster_wallet), caller: wallet.publicKey, jobId: job.id };
+  const { instruction, jobEscrow } = action === 'release_claim'
+    ? await buildReleaseClaimInstruction(keys)
+    : action === 'expire_dispute'
+    ? await buildExpireDisputeInstruction(keys)
+    : await buildAcceptAndReleaseInstruction({
+      ...keys, worker: new PublicKey(job.worker_wallet || ''),
+      treasury: (await readEscrowPlatform(connection)).treasury, posterMustSign: false,
+    });
+  if (jobEscrow.toBase58() !== job.escrow_pda) throw new Error('Escrow address mismatch.');
+  await sendAndWait(new Transaction().add(instruction), connection, wallet);
+}
+
+/** Collect payment for work nobody reviewed, or the refund for a dispute nobody ruled on. */
+export async function finishOverdue(token: string, job: Task, connection: Connection, wallet: Wallet) {
+  const fresh = await syncEscrowAsUser(token, job.id);
+  if (!fresh.ok) return fresh;
+  // No escrow left means someone else already sent this step.
+  if (fresh.data.onchain_status) {
+    if (fresh.data.status !== job.status) throw new Error(CHANGED);
+    await sendTimeoutStep(fresh.data, connection, wallet);
+  }
+  return syncUntil(token, job.id, settled);
+}
+
+/** Cancel and refund. After a missed deadline, a first transaction frees the expired claim. */
+export async function cancelTask(
+  token: string, job: Task, connection: Connection, wallet: Wallet, notify: (message: string) => void,
+) {
+  if (job.escrow_mode !== 'smart_contract') return cancelJobAsUser(token, job.id);
+  const poster = wallet.publicKey;
+  if (!poster || poster.toBase58() !== job.poster_wallet) throw new Error('Connect the wallet that funded this job.');
+  let fresh = await syncEscrowAsUser(token, job.id);
+  if (fresh.ok && fresh.data.onchain_status === 'claimed') {
+    notify('Your wallet will ask twice: once to free the job, once to refund you.');
+    await sendTimeoutStep(fresh.data, connection, wallet);
+    fresh = await syncUntil(token, job.id, now => now.status === 'open' && now.onchain_status === 'open');
+  }
+  if (!fresh.ok) return fresh;
+  if (fresh.data.onchain_status) {
+    if (fresh.data.status !== 'open') throw new Error(CHANGED);
+    await checkEscrowNetwork(connection, job.solana_cluster);
+    const { instruction, jobEscrow } = await buildCancelJobInstruction({ poster, jobId: job.id });
+    if (jobEscrow.toBase58() !== job.escrow_pda) throw new Error('Escrow address mismatch.');
+    await sendAndWait(new Transaction().add(instruction), connection, wallet);
+  }
+  return syncUntil(token, job.id, settled);
 }
