@@ -160,7 +160,7 @@ test('legacy claim links redirect privately before rendering the dashboard', asy
     assert.equal(response.status, 303);
     assert.match(response.headers.get('cache-control'), /no-store/);
     assert.equal(response.headers.get('referrer-policy'), 'no-referrer');
-    const url = new URL(response.headers.get('location'));
+    const url = new URL(response.headers.get('location'), base);
     assert.equal(url.origin, new URL(base).origin);
     assert.equal(url.pathname, '/dashboard');
     assert.equal(url.search, '');
