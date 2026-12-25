@@ -71,6 +71,21 @@ jobs:
       - name: Run Solana, Crypto, x402/MPP, agent endpoint, Agent Readiness & Fuzz tests
         run: node --test tests/solana.test.mjs tests/solana-rpc.test.mjs tests/crypto.test.mjs tests/x402.test.mjs tests/agent-endpoint.test.mjs tests/agent-readiness.test.mjs tests/fuzz.test.mjs tests/escrow-client.test.mjs tests/escrow-funding.test.mjs
 
+      - name: Check Firestore rules and payment integrity with synthetic transactions
+        env:
+          FIRESTORE_EMULATOR_HOST: 127.0.0.1:8080
+          GCLOUD_PROJECT: demo-agent-garden
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/cloud-firestore-emulator-v1.22.0.jar"
+          curl -fsSL --retry 3 "https://storage.googleapis.com/firebase-preview-drop/emulator/$(basename "$jar")" -o "$jar"
+          echo "9b6498b7f62714d67f48f59b3818883cd682dbcd46b9f59511de81c97bb5166c  $jar" | sha256sum --check
+          "$JAVA_HOME_21_X64/bin/java" -jar "$jar" --host 127.0.0.1 --port 8080 > "$RUNNER_TEMP/firestore.log" 2>&1 &
+          server=$!
+          trap 'kill "$server" 2>/dev/null || true' EXIT
+          curl -fsS --retry 10 --retry-connrefused --retry-delay 1 "http://$FIRESTORE_EMULATOR_HOST/" >/dev/null
+          node --test --test-concurrency=1 tests/rules.test.mjs tests/payment-integrity.test.mjs
+
       - name: Run npm dependency audit (high/critical summary)
         id: npm_audit
         continue-on-error: true

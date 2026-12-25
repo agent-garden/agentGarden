@@ -599,3 +599,113 @@ test('wallet retry debits once after a provider error and refuses a second calle
   assert.equal((await db.collection('agents').doc(callerId).get()).get('spend_allowance_lamports'), 0);
   assert.equal((await db.collection('ledger_entries').where('ref', '==', first.receipt.receipt_id).get()).size, 2);
 });
+
+const { payoutMemo } = require('@/lib/payout-proof');
+const withdrawalAmount = 12_345_678;
+async function pendingWithdrawal() {
+  const uid = 'withdraw-' + randomUUID();
+  const wallet = db.doc('wallets/' + uid);
+  await wallet.set({ balance_lamports: withdrawalAmount });
+  const { payout_id: id } = await market.requestSolPayout(uid, withdrawalAmount, worker.toBase58());
+  const ref = db.doc('payout_requests/' + id);
+  const pay = sig => market.settlePayout(id, 'paid', '', 'admin', sig);
+  return { id, ref, wallet, pay };
+}
+
+function transferPayout(id, { from = treasury, to = worker, amount = withdrawalAmount, memo = payoutMemo(id), extra = [] } = {}) {
+  const sig = signature();
+  const instructions = [SystemProgram.transfer({ fromPubkey: from, toPubkey: to, lamports: amount })];
+  if (memo) instructions.push(new TransactionInstruction({
+    programId: new PublicKey('MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr'), keys: [], data: Buffer.from(memo),
+  }));
+  finalized(sig, from, instructions.concat(extra), { [from]: -amount, [to]: amount });
+  // This fixture starts with enough SOL to cover the transfer and network fee.
+  chain.get(sig).meta.preBalances[0] += 20_000_000;
+  chain.get(sig).meta.postBalances[0] += 20_000_000;
+  return sig;
+}
+
+test('withdrawal requires a finalized, exact treasury transfer tied to the pending request', async () => {
+  const { id, ref, pay, wallet } = await pendingWithdrawal();
+  await assert.rejects(pay(), /signature/);
+  await assert.rejects(pay('bad'), /signature/);
+  await assert.rejects(pay(signature()), /finality/);
+  const extra = [SystemProgram.transfer({ fromPubkey: treasury, toPubkey: poster, lamports: 1 })];
+  for (const options of [{ from: poster }, { to: poster }, { amount: withdrawalAmount - 1 },
+    { memo: '' }, { memo: payoutMemo(randomUUID()) }, { extra }]) {
+    await assert.rejects(pay(transferPayout(id, options)), /does not match/);
+  }
+  const sig = transferPayout(id);
+  const tx = chain.get(sig);
+  tx.meta.err = 'failed';
+  await assert.rejects(pay(sig), /Failed/);
+  tx.meta.err = null;
+  tx.blockTime -= 60;
+  await assert.rejects(pay(sig), /predates/);
+  tx.blockTime += 60;
+  tx.meta.postBalances[0]++;
+  await assert.rejects(pay(sig), /does not match/);
+  tx.meta.postBalances[0]--;
+  tx.meta.postBalances[1]--;
+  await assert.rejects(pay(sig), /does not match/);
+  tx.meta.postBalances[1]++;
+  const cluster = process.env.NEXT_PUBLIC_SOLANA_CLUSTER;
+  try {
+    process.env.NEXT_PUBLIC_SOLANA_CLUSTER = 'mainnet-beta';
+    await assert.rejects(pay(sig), /network/);
+    await ref.update({ solana_cluster: 'mainnet-beta' });
+    await assert.rejects(pay(sig), /network mismatch/);
+  } finally { process.env.NEXT_PUBLIC_SOLANA_CLUSTER = cluster; }
+  assert.equal((await ref.get()).get('status'), 'pending');
+  assert.equal((await wallet.get()).get('pending_payout_lamports'), withdrawalAmount);
+  assert.equal((await db.doc('payout_receipts/' + sig).get()).exists, false);
+  assert.equal((await db.collection('ledger_entries').where('ref', '==', id).get()).size, 1);
+});
+
+test('payout and receipt commit once under concurrent verification and a lost response', async () => {
+  const { id, ref, pay, wallet } = await pendingWithdrawal();
+  const sig = transferPayout(id, { extra: [ComputeBudgetProgram.setComputeUnitLimit({ units: 50000 })] });
+  const before = (await db.doc('platform/treasury').get()).get('payouts_lamports') ?? 0;
+  await Promise.all([pay(sig), pay(sig)]);
+  chain.delete(sig);
+  await pay(sig);
+  await assert.rejects(pay(signature()), /already settled/);
+  await assert.rejects(market.settlePayout(id, 'rejected', '', 'admin'), /already settled/);
+  assert.equal((await ref.get()).get('payout_tx'), sig);
+  assert.equal((await db.doc('payout_receipts/' + sig).get()).get('payout_id'), id);
+  assert.equal((await wallet.get()).get('pending_payout_lamports'), 0);
+  assert.equal((await wallet.get()).get('withdrawn_lamports'), withdrawalAmount);
+  assert.equal((await db.doc('platform/treasury').get()).get('payouts_lamports'), before + withdrawalAmount);
+  assert.equal((await db.collection('ledger_entries').where('ref', '==', id).get()).size, 2);
+});
+
+test('withdrawal rejects reused receipts, mismatched pending balances and changes during verification', async t => {
+  const { id, pay, wallet, ref } = await pendingWithdrawal();
+  const replay = transferPayout(id);
+  await db.doc('payout_receipts/' + replay).create({ payout_id: 'different' });
+  await assert.rejects(pay(replay), /already used/);
+  const sig = transferPayout(id);
+  await wallet.update({ pending_payout_lamports: 0 });
+  await assert.rejects(pay(sig), /balance/);
+  await wallet.update({ pending_payout_lamports: withdrawalAmount });
+  t.mock.method(rpc, 'getTransaction', async () => {
+    await ref.update({ solana_address: poster.toBase58() });
+    return chain.get(sig);
+  });
+  await assert.rejects(pay(sig), /changed/);
+  assert.equal((await ref.get()).get('status'), 'pending');
+  assert.equal((await db.doc('payout_receipts/' + sig).get()).exists, false);
+});
+
+test('rejecting an unsent withdrawal returns funds once and fiat payments stay separate', async () => {
+  const { id, wallet } = await pendingWithdrawal();
+  await assert.rejects(market.settlePayout(id, 'other', '', 'admin'), /Invalid/);
+  await assert.rejects(market.settlePayout(id, 'rejected', '', 'admin', signature()), /existing transfer/);
+  await market.settlePayout(id, 'rejected', '', 'admin');
+  await assert.rejects(market.settlePayout(id, 'rejected', '', 'admin'), /already settled/);
+  assert.equal((await wallet.get()).get('balance_lamports'), withdrawalAmount);
+  await wallet.update({ balance_cents: 1500 });
+  const usd = await market.requestPayout(wallet.id, 1500, 'manual');
+  await market.settlePayout(usd.payout_id, 'paid', '', 'admin');
+  assert.equal((await wallet.get()).get('withdrawn_cents'), 1500);
+});

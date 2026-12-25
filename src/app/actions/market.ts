@@ -236,8 +236,8 @@ export async function adminResolveDispute(
   return run(async () => resolveDispute(jobId, outcome, note || '', (await requireAdmin(idToken)).uid, txSignature));
 }
 
-export async function adminSettlePayout(idToken: string, payoutId: string, outcome: 'paid' | 'rejected', note: string) {
-  return run(async () => settlePayout(payoutId, outcome, note || '', (await requireAdmin(idToken)).uid));
+export async function adminSettlePayout(idToken: string, payoutId: string, outcome: 'paid' | 'rejected', note: string, txSignature?: string) {
+  return run(async () => settlePayout(payoutId, outcome, note || '', (await requireAdmin(idToken)).uid, txSignature));
 }
 
 export async function adminGrantSolCredit(idToken: string, who: string, lamports: number, note: string) {

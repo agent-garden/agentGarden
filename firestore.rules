@@ -385,6 +385,7 @@ service cloud.firestore {
     match /escrow_txs/{sig} { allow read, write: if false; }
     match /wallets/{ownerId} { allow read, write: if false; }
     match /ledger_entries/{entryId} { allow read, write: if false; }
+    match /payout_receipts/{signature} { allow read, write: if false; }
     match /payout_requests/{payoutId} { allow read, write: if false; }
     match /platform/{docId} { allow read, write: if false; }
     match /pending_agent_claims/{claimCode} { allow read, write: if false; }
