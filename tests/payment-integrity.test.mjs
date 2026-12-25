@@ -792,6 +792,10 @@ test('a failed Auth mirror leaves the revocation in force and a retry repairs th
   const { setAdminRole, checkAdmin } = require('@/app/actions/admin');
   auth.setCustomUserClaims.mock.mockImplementationOnce(async () => { throw Error('Auth unavailable'); });
   await assert.rejects(setAdminRole(owner, target.uid, false), /Auth unavailable/);
+  const { rows } = await getAdminPage(owner, { list: 'history', filter: 'actor', search: owner.uid });
+  assert.ok(rows.some(r => r.action === 'revoke_admin' && r.outcome === 'success'));
+  assert.ok(rows.some(r => r.action === 'sync_admin' && r.outcome === 'failed'));
+  assert.equal(JSON.stringify(rows).includes('Auth unavailable'), false);
   assert.equal((await checkAdmin(target)).isAdmin, false);
   assert.equal((await db.doc('users/' + target.uid).get()).exists, false);
   await setAdminRole(owner, target.uid, false);
@@ -1022,4 +1026,132 @@ test('existing paid balances and job recovery remain available outside the free 
   success(await actions.cancelJobAsUser(viewer, task.id));
   assert.equal((await ref.get()).get('balance_lamports'), sol.MIN_BUDGET_LAMPORTS);
   assert.equal((await ref.get()).get('held_lamports'), 0);
+});
+
+const adminActions = require('@/app/actions/admin');
+const { getAdminPage } = require('@/app/actions/admin-directory');
+const { PAGE_SIZE } = require('@/lib/admin-directory');
+
+test('admin lists require current privileges, reject unlisted filters and never return private fields', async t => {
+  const { owner, target, viewer } = fakeAuth(t);
+  const ref = db.doc('users/' + target.uid);
+  await ref.set({ id: 'spoofed', email: target.email, invite_code_used: 'hidden', monthly_invite_limit: 0 });
+  for (const list of ['users', 'requests', 'agents', 'codes', 'history']) {
+    const input = { list, filter: list === 'history' ? 'recent' : 'all' };
+    await assert.rejects(getAdminPage(viewer, input), /privileges/);
+    await assert.rejects(getAdminPage(null, input), /Sign in/);
+  }
+  const page = await getAdminPage(owner, { list: 'users', filter: 'uid', search: target.uid });
+  assert.equal(page.rows[0].id, target.uid);
+  assert.equal(page.rows[0].limit, 0);
+  assert.equal(JSON.stringify(page).includes('hidden'), false);
+  for (const input of [
+    { list: 'users', filter: 'email', search: '' }, { list: 'agents', filter: 'uid', search: 'me' },
+    { list: 'agent_keys', filter: 'all' }, { list: '__proto__', filter: 'all' },
+    { list: 'codes', filter: 'all', after: 'users/foo' },
+  ]) await assert.rejects(getAdminPage(owner, input), /Invalid/);
+  await adminActions.setAdminRole(owner, target.uid, false);
+  await assert.rejects(getAdminPage(target, { list: 'history', filter: 'recent' }), /privileges/);
+  await assert.rejects(adminActions.approveInviteRequests(target, ['pending']), /privileges/);
+  await assert.rejects(adminActions.approveInviteRequests(viewer, ['pending']), /privileges/);
+  const history = await getAdminPage(owner, { list: 'history', filter: 'actor', search: owner.uid });
+  assert.equal(history.rows[0].action, 'revoke_admin');
+  assert.equal(history.rows[0].outcome, 'success');
+});
+
+test('all four directories filter on the server and paginate across tied values, including missing cursors', async t => {
+  const { owner } = fakeAuth(t);
+  const key = 'T' + randomUUID().replaceAll('-', '').toUpperCase().slice(0, 12);
+  const fixtures = [
+    ['requests', 'invite_requests', 'email', { email: key + '@example.test', status: 'pending', generated_code: 'hidden' }],
+    ['users', 'users', 'name', { displayName: key, invite_code_used: 'hidden' }],
+    ['agents', 'agents', 'handle', { handle: '@' + key, private_key: 'hidden' }],
+    ['codes', 'invite_codes', 'code', { assigned_to: 'Referral', uses_left: 1, created_at: 100, extra: 'hidden' }],
+  ];
+  const batch = db.batch();
+  for (const [, collection, , fields] of fixtures) {
+    for (let i = 0; i < PAGE_SIZE + 3; i++) batch.set(db.doc(collection + '/' + key + i), fields);
+  }
+  await batch.commit();
+  for (const [list, collection, filter] of fixtures) {
+    const input = { list, filter, search: key };
+    const first = await getAdminPage(owner, input);
+    assert.equal(first.rows.length, PAGE_SIZE, list);
+    if (list === 'requests') assert.equal(first.pendingCount, PAGE_SIZE + 3);
+    assert.equal(JSON.stringify(first).includes('hidden'), false);
+    assert.equal(first.next, first.rows.at(-1).id);
+    const next = await getAdminPage(owner, { ...input, after: first.next });
+    assert.equal(next.rows.length, 3);
+    assert.equal(next.next, null);
+    assert.equal(new Set([...first.rows, ...next.rows].map(r => r.id)).size, PAGE_SIZE + 3);
+    assert.deepEqual(await getAdminPage(owner, input), first);
+    await db.doc(collection + '/' + first.next).delete();
+    assert.equal((await getAdminPage(owner, { ...input, after: first.next })).stale, true);
+    assert.deepEqual((await getAdminPage(owner, { ...input, search: key + 'missing' })).rows, []);
+  }
+  const unused = await getAdminPage(owner, { list: 'codes', filter: 'unused' });
+  assert.ok(unused.next);
+  const rest = await getAdminPage(owner, { list: 'codes', filter: 'unused', after: unused.next });
+  assert.ok(rest.rows.length > 0 && rest.rows.every(r => r.uses > 0));
+});
+
+test('concurrent approvals, duplicate selections, stale requests and retries issue a single usable code', async t => {
+  const { owner, target } = fakeAuth(t);
+  const pending = db.collection('invite_requests').doc();
+  const rejected = db.collection('invite_requests').doc();
+  const corrupt = db.collection('invite_requests').doc();
+  const applicant = randomUUID() + '@example.test';
+  await pending.set({ email: applicant, status: 'pending', intended_use: 'do-not-log', name: 'private-applicant' });
+  await rejected.set({ email: applicant, status: 'rejected' });
+  await corrupt.set({ email: applicant, status: 'pending', generated_code: 'do-not-reissue' });
+  const approve = adminActions.approveInviteRequests;
+  for (const invalid of [[], ['foo/bar'], [null], Array(101).fill(pending.id)]) {
+    await assert.rejects(approve(owner, invalid), /valid invite/);
+  }
+  const responses = await Promise.all([approve(owner, [pending.id, pending.id]), approve(target, [pending.id])]);
+  assert.deepEqual(responses.flatMap(r => r.results.map(x => x.outcome)).sort(), ['already_approved', 'approved']);
+  const code = (await pending.get()).get('generated_code');
+  const issued = db.doc('invite_codes/' + code);
+  assert.equal((await issued.get()).get('assigned_to'), applicant);
+  await issued.update({ uses_left: 0 });
+  const again = await approve(owner, [pending.id, rejected.id, corrupt.id, randomUUID()]);
+  assert.equal(again.success, false);
+  assert.deepEqual(again.results.map(r => r.outcome), ['already_approved', 'not_pending', 'invalid', 'missing']);
+  assert.equal((await issued.get()).get('uses_left'), 0);
+  assert.equal((await db.collection('invite_codes').where('assigned_to', '==', applicant).get()).size, 1);
+  const log = (await db.collection('admin_history').where('actor_uid', 'in', [owner.uid, target.uid]).get()).docs.map(d => d.data());
+  assert.equal(log.length, 6);
+  assert.equal(log.filter(d => d.outcome === 'approved').length, 1);
+  assert.ok(log.every(d => d.action === 'approve_invite' && d.created_at.toMillis() > 0));
+  assert.equal(new Set(log.filter(d => ['approved', 'already_approved'].includes(d.outcome)).map(d => d.reference)).size, 1);
+  for (const secret of [code, applicant, pending.id, 'private-applicant', 'do-not-log', 'do-not-reissue']) {
+    assert.equal(JSON.stringify(log).includes(secret), false);
+  }
+});
+
+test('code collision leaves both records intact, allows a retry and records sanitized results', async t => {
+  const { owner } = fakeAuth(t);
+  const ref = db.collection('invite_requests').doc();
+  await ref.set({ status: 'pending', email: 'collision@example.test' });
+  const codes = await adminActions.batchGenerateInviteCodes(owner, 2);
+  const existing = db.doc('invite_codes/' + codes.codes[0]);
+  const original = (await existing.get()).data();
+  const generator = require('@/lib/server-auth');
+  const stub = t.mock.method(generator, 'generateInviteCode', () => existing.id);
+  const failed = await adminActions.approveInviteRequests(owner, [ref.id]);
+  assert.equal(failed.results[0].outcome, 'failed');
+  assert.equal((await ref.get()).get('status'), 'pending');
+  assert.deepEqual((await existing.get()).data(), original);
+  stub.mock.restore();
+  assert.equal((await adminActions.approveInviteRequests(owner, [ref.id])).success, true);
+  await db.doc('users/' + owner.uid).set({ monthly_invite_limit: 0 });
+  await adminActions.updateMonthlyLimit(owner, owner.uid, 10);
+  await adminActions.resetAllUserInvites(owner);
+  assert.equal((await db.doc('users/' + owner.uid).get()).get('invites_remaining'), 10);
+  const { rows } = await getAdminPage(owner, { list: 'history', filter: 'actor', search: owner.uid });
+  assert.equal(rows.length, 5);
+  assert.ok(rows.some(r => r.outcome === 'failed'));
+  assert.ok(rows.some(r => r.action === 'generate_codes' && r.count === 2));
+  assert.ok(rows.some(r => r.action === 'update_quota' && r.quota === 10));
+  assert.equal(JSON.stringify(rows).includes(existing.id), false);
 });

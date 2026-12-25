@@ -1,5 +1,6 @@
 import 'server-only';
 import { FieldValue, type Transaction } from 'firebase-admin/firestore';
+import { recordActivity } from '@/lib/admin-history';
 import { initializeAdmin } from '@/firebase/admin';
 
 // Explicit revocation must outlive a cached ID token, profile deletion and another
@@ -39,6 +40,10 @@ async function syncAdminClaim(uid: string) {
   throw new Error('Admin access changed during synchronization. Check the current role.');
 }
 
+// The Firestore role decision may have succeeded even if updating the
+// separate Firebase Auth claim failed. Keep the two outcomes distinct.
+export class AdminClaimSyncError extends Error {}
+
 export async function changeAdminRole(uid: string, makeAdmin: boolean, actor: string | null) {
   const { db, auth } = initializeAdmin();
   // A null actor denotes initial provisioning from a verified, allowlisted email.
@@ -62,12 +67,17 @@ export async function changeAdminRole(uid: string, makeAdmin: boolean, actor: st
       tx.delete(role);
     }
     if (user.exists && user.get('isAdmin') !== makeAdmin) tx.update(profile, { isAdmin: makeAdmin });
+    if (actor !== null) recordActivity(tx, actor, makeAdmin ? 'grant_admin' : 'revoke_admin', 'success', { path: profile.path });
     return true;
   });
   if (!applied) return false;
 
   // A failed claim update never rolls back a revocation. Retrying is safe.
-  const actual = await syncAdminClaim(uid);
-  if (actor !== null && actual !== makeAdmin) throw new Error('Admin access changed. Check the current role.');
-  return actual;
+  try {
+    const actual = await syncAdminClaim(uid);
+    if (actor !== null && actual !== makeAdmin) throw new Error('Admin access changed. Check the current role.');
+    return actual;
+  } catch (error) {
+    throw new AdminClaimSyncError(error instanceof Error ? error.message : 'Could not sync admin claim.');
+  }
 }

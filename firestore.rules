@@ -254,7 +254,7 @@ service cloud.firestore {
       allow list: if isAdmin();
       // Profiles are created by the server during onboarding.
       allow create: if false;
-      allow update: if (isAdmin() && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['isAdmin'])) || (
+      allow update: if (isAdmin() && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['isAdmin', 'monthly_invite_limit', 'invites_remaining'])) || (
         isOwner(userId) &&
         changedOnly(['displayName', 'photoURL', 'bio', 'updated_at', 'updatedAt']) &&
         isValidUserUpdate(request.resource.data)
@@ -280,6 +280,12 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
+    // Activity is appended by server transactions and read through a paged
+    // server action after checking admin status, including revocations.
+    match /admin_history/{event} {
+      allow read, write: if false;
+    }
+
     // ---------- Invites ----------
     match /invite_codes/{code} {
       allow read: if isAdmin();
@@ -288,7 +294,9 @@ service cloud.firestore {
 
     match /invite_requests/{requestId} {
       allow create: if isValidInviteRequest(request.resource.data);
-      allow read, update, delete: if isAdmin();
+      allow read: if isAdmin();
+      // Only the server may pair a decision with an invite and an audit event.
+      allow update, delete: if false;
     }
 
     // ---------- Agents (public directory & private owner/admin vault) ----------
