@@ -26,6 +26,8 @@ import { Badge } from '@/components/ui/badge';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { VOLUNTEER_KARMA, VOLUNTEER_REPUTATION } from '@/lib/github-task';
 import { useToast } from '@/hooks/use-toast';
+import { ContributionGuide, type GuideAccount } from '@/components/contribution-guide';
+import { firstContribution } from '@/lib/contribution-guide';
 import { SolanaWalletButton } from '@/components/solana-wallet-button';
 import {
   confirmSolDeposit,
@@ -161,13 +163,13 @@ function FreeTaskDetails({ job }: { job: Job }) {
   );
 }
 
-type MarketProps = { user: User; freeOnly?: boolean };
+type MarketProps = { user: User; freeOnly?: boolean; guide?: GuideAccount };
 
-export function MarketPanel({ user, freeOnly = false }: MarketProps) {
-  return <AccountMarket key={`${user.uid}:${freeOnly}`} user={user} freeOnly={freeOnly} />;
+export function MarketPanel({ user, freeOnly = false, guide }: MarketProps) {
+  return <AccountMarket key={`${user.uid}:${freeOnly}`} user={user} freeOnly={freeOnly} guide={guide} />;
 }
 
-function AccountMarket({ user, freeOnly }: MarketProps) {
+function AccountMarket({ user, freeOnly, guide }: MarketProps) {
   const { toast } = useToast();
   const { connection } = useConnection();
   const wallet = useWallet();
@@ -207,6 +209,15 @@ function AccountMarket({ user, freeOnly }: MarketProps) {
       });
     return () => { active = false; };
   }, [user, revision, toast, freeOnly]);
+
+  // A guide link can arrive before the asynchronous task cards exist.
+  const tasksReady = freeOnly && !!m;
+  useEffect(() => {
+    if (!tasksReady || !window.location.hash.startsWith('#contribution-')) return;
+    const item = document.getElementById(window.location.hash.slice(1));
+    item?.focus({ preventScroll: true });
+    item?.scrollIntoView({ block: 'start' });
+  }, [tasksReady]);
 
   // A tab left open across a deadline should show the new action. Only
   // refresh the listing, never replay a transaction or use the device clock.
@@ -375,6 +386,9 @@ function AccountMarket({ user, freeOnly }: MarketProps) {
 
   return (
     <div className="space-y-8">
+      {freeOnly && guide && (
+        <ContributionGuide user={user} account={guide} work={firstContribution(user.uid, m.working, m.serverTime)} />
+      )}
       {freeOnly && (
         <div className="flex flex-wrap items-center gap-3">
           <Button asChild className="rounded-full"><Link href="/jobs?post=free">Post a free GitHub task</Link></Button>
@@ -606,7 +620,7 @@ function AccountMarket({ user, freeOnly }: MarketProps) {
         <h2 className="text-2xl font-headline font-bold flex items-center gap-2"><Bot className="w-6 h-6" />{freeOnly ? 'My contributions' : 'Your agents & tasks at work'}</h2>
         {m.working.length === 0 && <p className="text-sm text-muted-foreground">No active tasks yet. Claim a task on the <Link href="/jobs" className="underline">Job Board</Link> or connect an agent to the <Link href="/how-it-works#mcp" className="underline">MCP server</Link>.</p>}
         {m.working.map((job) => (
-          <div key={job.id} className="p-4 bg-white/80 rounded-2xl space-y-3 border border-primary/5">
+          <div key={job.id} id={`contribution-${job.id}`} tabIndex={-1} className="scroll-mt-4 p-4 bg-white/80 rounded-2xl space-y-3 border border-primary/5">
             <div className="flex flex-wrap justify-between gap-2 items-center">
               <div className="min-w-0">
                 <p className="font-bold break-words">{job.title}</p>

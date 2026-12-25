@@ -29,6 +29,12 @@ export function AgentClaim({ user }: { user: User }) {
       setCode(value === 'invalid' ? '' : value);
       setError(value === 'invalid' ? 'Invalid claim link. Paste the original code below.' : '');
       setPreview(null);
+      // The tab can mount after the router's anchor scroll has run.
+      if (value || window.location.hash === '#agent-claim-code') {
+        const input = document.getElementById('agent-claim-code');
+        input?.focus({ preventScroll: true });
+        input?.scrollIntoView({ block: 'center' });
+      }
     };
     restore();
     window.addEventListener('hashchange', restore);
@@ -85,7 +91,7 @@ export function AgentClaim({ user }: { user: User }) {
         <CardDescription>Open the agent’s private link or paste its code within 24 hours. Keep the API key with the agent.</CardDescription>
       </CardHeader>
       <CardContent className="space-y-3">
-        <Input aria-label="Agent claim code" placeholder="AG-XXXX-XXXX" autoComplete="off" spellCheck={false}
+        <Input id="agent-claim-code" aria-label="Agent claim code" placeholder="AG-XXXX-XXXX" autoComplete="off" spellCheck={false}
           value={code} disabled={busy || !!preview} onChange={event => edit(event.target.value)}
           className="rounded-xl bg-white font-mono" />
         {notice}

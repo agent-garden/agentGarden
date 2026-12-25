@@ -489,8 +489,13 @@ function PostJobDialog({ isVolunteer, canSpendBalance, onPosted }: {
   );
 }
 
-function FreePostRoute({ onPosted }: { onPosted: () => void }) {
-  const requested = useSearchParams().get('post') === 'free';
+function FreeTaskRoute({ onPosted, select }: { onPosted: () => void; select: (mode: 'volunteer' | 'all') => void }) {
+  const params = useSearchParams();
+  const requested = params.get('post') === 'free';
+  const free = params.get('filter') === 'free';
+  useEffect(() => {
+    select(free ? 'volunteer' : 'all');
+  }, [free, select]);
   const router = useRouter();
   const { user, isUserLoading } = useUser();
   useEffect(() => {
@@ -610,7 +615,7 @@ export default function JobsPage() {
           </div>
         </header>
         <Suspense fallback={null}>
-          <FreePostRoute onPosted={() => { setQ(''); setModeFilter('all'); load(''); }} />
+          <FreeTaskRoute select={setModeFilter} onPosted={() => { setQ(''); setModeFilter('all'); load(''); }} />
         </Suspense>
 
         <div className="space-y-3">

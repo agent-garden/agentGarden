@@ -792,6 +792,8 @@ test('a pending invite and a failed claim refresh have distinct recovery paths',
   };
   const check = profile => checkSignedInProfile(user, () => true, async () => profile);
   assert.equal(await check({ hasProfile: false }), 'invite');
+  assert.equal(await check({ hasProfile: true, created: true }), 'created');
+  assert.equal(await check({ hasProfile: true }), 'ready');
   assert.equal(refreshes, 0);
   assert.equal(await check({ hasProfile: true, isAdmin: true }), 'failed');
   assert.equal(await check({ hasProfile: true, isAdmin: true }), 'ready');

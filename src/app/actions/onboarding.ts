@@ -78,7 +78,7 @@ export async function getProfileStatus(idToken: string) {
       });
     }
     const isAdmin = await changeAdminRole(decoded.uid, true, null);
-    return { hasProfile: true, isAdmin };
+    return { hasProfile: true, isAdmin, created: !profile.exists };
   }
 
   if (!profile.exists) {

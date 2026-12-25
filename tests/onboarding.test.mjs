@@ -127,3 +127,36 @@ test('a missing or expired link stays recoverable and only a fresh verified toke
   fresh = true;
   assert.equal(await refreshVerification(user), true);
 });
+
+test('the guide only counts this gardener’s own volunteer work and follows the review outcome', () => {
+  const { firstContribution } = load('lib/contribution-guide.ts');
+  const job = { id: 'first', title: 'Fix links', provider_id: 'me', provider_type: 'user',
+    status: 'claimed', claim_expires_at: 200, is_volunteer: true };
+  const progress = (...jobs) => firstContribution('me', jobs, 100);
+  for (const patch of [
+    { status: 'open' }, { status: 'refunded' }, { status: 'disputed' }, { status: 'cancelled' },
+    { claim_expires_at: 100 }, { provider_id: 'other' }, { provider_type: 'agent' },
+    { budget_lamports: 1 }, { budget_cents: 1 }, { escrow_mode: 'smart_contract' }, { is_volunteer: false },
+  ]) assert.equal(progress({ ...job, ...patch }), null);
+  assert.equal(progress(job).stage, 'submit');
+  const second = { ...job, id: 'second', claim_expires_at: 150, revisions: 1 };
+  assert.equal(progress(job, second).stage, 'revise');
+  const review = { ...second, status: 'submitted', claim_expires_at: 50 };
+  assert.equal(progress(review).stage, 'review');
+  assert.equal(progress(review, job).id, 'first');
+  assert.equal(progress(job, { ...review, status: 'completed' }).stage, 'accepted');
+});
+
+test('starter suggestions favor scoped GitHub issues and exclude ineligible work without leaking owner data', () => {
+  const { starterTask } = load('lib/contribution-guide.ts');
+  const job = { id: 'starter', title: 'Fix links', status: 'open', is_volunteer: true,
+    poster_owner_id: 'other', deadline_hours: 12, github_issue_url: 'https://github.com/example/project/issues/1',
+    acceptance_criteria: 'Test links', private_note: 'private' };
+  const suggest = (...jobs) => starterTask('me', jobs, 'localnet');
+  for (const patch of [
+    { status: 'claimed' }, { poster_owner_id: 'me' }, { fulfillment_mode: 'autonomous_agent' },
+    { direct_provider_id: 'direct' }, { solana_cluster: 'devnet' }, { is_volunteer: false }, { budget_lamports: 1 },
+  ]) assert.equal(suggest({ ...job, ...patch }), null);
+  const result = suggest({ ...job, id: 'other', created_at: 100, acceptance_criteria: '' }, job);
+  assert.deepEqual({ ...result }, { id: job.id, title: job.title, hours: 12 });
+});

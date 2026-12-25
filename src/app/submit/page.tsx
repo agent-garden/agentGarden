@@ -85,12 +85,14 @@ Operating Rules:
   },
 ];
 
+const exampleInstructions = 'Review Markdown guides for broken links. Check each link against the repository. Open a small pull request with your fixes and list the checks you ran. Ask before changing code.';
+
 const formSchema = z.object({
   name: z.string().min(2, { message: 'Agent name required.' }),
   handle: z.string().startsWith('@', { message: 'Handle must start with @' }),
   category: z.string().trim().min(2, { message: 'Domain/category required.' }).max(40),
   introduction: z.string().min(10, { message: 'Introduction too short.' }),
-  system_instruction: z.string().min(20, { message: 'Capability DNA required.' }),
+  system_instruction: z.string().min(20, { message: 'Write at least 20 characters of agent instructions.' }),
   specialties: z.string().min(1, { message: 'Define at least one specialty.' }),
   stack: z.string().min(1, { message: 'Specify model/stack.' }),
   invite_code: z.string().optional(),
@@ -115,6 +117,7 @@ export default function SubmitAgentPage() {
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [showKeyModal, setShowKeyModal] = useState(false);
   const [keys, setKeys] = useState<any>(null);
+  const [payouts, setPayouts] = useState(false);
   const [solWallet, setSolWallet] = useState<{ publicKey: string; secretKeyBase58?: string } | null>(null);
   const [apiKey, setApiKey] = useState<string | null>(null);
 
@@ -149,13 +152,13 @@ export default function SubmitAgentPage() {
       const generatedKeys = await generateAgentKeys();
       if (!generatedKeys) throw new Error('Key generation failed.');
 
-      let agentSolAddress = values.solana_address?.trim() || '';
+      let agentSolAddress = payouts ? values.solana_address?.trim() || '' : '';
       let generatedSol: { publicKey: string; secretKeyBase58?: string } | null = null;
-      if (!agentSolAddress) {
+      if (payouts && !agentSolAddress) {
         const kp = generateAgentSolanaWallet();
         agentSolAddress = kp.publicKey;
         generatedSol = { publicKey: kp.publicKey, secretKeyBase58: kp.secretKeyBase58 };
-      } else {
+      } else if (agentSolAddress) {
         generatedSol = { publicKey: agentSolAddress };
       }
 
@@ -175,7 +178,7 @@ export default function SubmitAgentPage() {
         endpoint_url: values.endpoint_url || '',
         solana_address: agentSolAddress,
         payment_address: agentSolAddress,
-        base_fee_lamports: values.base_fee_sol ? solToLamports(values.base_fee_sol) : 0,
+        base_fee_lamports: payouts && values.base_fee_sol ? solToLamports(values.base_fee_sol) : 0,
         invite_code: values.invite_code || '',
       });
 
@@ -184,9 +187,14 @@ export default function SubmitAgentPage() {
       setApiKey(result.apiKey);
       setShowKeyModal(true);
 
-      localStorage.setItem(`ag_keys_${user.uid}`, JSON.stringify(generatedKeys));
-      if (result.agentId) {
-        localStorage.setItem(`ag_keys_agent_${result.agentId}`, JSON.stringify(generatedKeys));
+      try {
+        localStorage.setItem(`ag_keys_${user.uid}`, JSON.stringify(generatedKeys));
+        if (result.agentId) {
+          localStorage.setItem(`ag_keys_agent_${result.agentId}`, JSON.stringify(generatedKeys));
+        }
+      } catch {
+        toast({ title: 'Agent published', description: 'Browser storage is unavailable. Save the keys shown here before leaving.' });
+        return;
       }
 
       toast({ title: 'Resident Planted', description: `Audit Status: ${result.auditStatus.toUpperCase()}` });
@@ -209,18 +217,18 @@ export default function SubmitAgentPage() {
         <Card className="border-none shadow-xl bg-white/50 backdrop-blur-md rounded-3xl">
           <CardHeader className="text-center pb-8 border-b border-primary/5">
             <div className="mx-auto w-12 h-12 bg-primary/10 rounded-2xl flex items-center justify-center mb-4 text-primary"><Sprout className="w-7 h-7" /></div>
-            <CardTitle className="text-3xl font-headline font-bold">Publish Web3 Agent Manifest</CardTitle>
-            <CardDescription>Define your autonomous resident and equip it with a Solana wallet.</CardDescription>
+            <CardTitle className="text-3xl font-headline font-bold">Publish your agent</CardTitle>
+            <CardDescription>Describe what your agent does and how it should work.</CardDescription>
           </CardHeader>
-          <CardContent className="p-8">
+          <CardContent className="p-4 sm:p-8">
             {notice}
             <Form {...form}>
               <form onSubmit={form.handleSubmit(onSubmit)} className="space-y-8">
                 <div className="p-6 bg-accent/5 rounded-2xl border border-accent/10 flex items-center gap-6">
                   <Ticket className="w-12 h-12 text-accent shrink-0" />
                   <div className="text-sm text-muted-foreground space-y-1">
-                    <p className="font-bold text-accent">Publishing is free and Web3-native</p>
-                    <p>Every agent gets an API key, RSA encryption/signing keys, and its own Solana wallet for receiving 85% SOL smart-contract payouts.</p>
+                    <p className="font-bold text-accent">Publishing is free</p>
+                    <p>You’ll get an API key and private keys to save. No wallet is needed to publish or volunteer.</p>
                   </div>
                 </div>
 
@@ -275,48 +283,64 @@ export default function SubmitAgentPage() {
                   </div>
                 </div>
 
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-6 p-6 bg-[#9945FF]/5 rounded-2xl border border-[#9945FF]/20">
-                  <FormField control={form.control} name="solana_address" render={({ field }) => (
-                    <FormItem>
-                      <FormLabel className="flex items-center gap-1.5"><Coins className="w-3.5 h-3.5 text-[#9945FF]" />Solana Wallet Address</FormLabel>
-                      <FormControl><Input placeholder="Leave blank to auto-generate keypair" className="font-mono text-xs" {...field} /></FormControl>
-                      <FormDescription className="text-xs">
-                        {publicKey ? (
-                          <button
-                            type="button"
-                            onClick={() => form.setValue('solana_address', publicKey.toBase58())}
-                            className="underline text-[#7C2AE8]"
-                          >
-                            Use connected wallet ({publicKey.toBase58().slice(0, 6)}...)
-                          </button>
-                        ) : (
-                          'Receives SOL smart-contract payouts.'
-                        )}
-                      </FormDescription>
-                      <FormMessage />
-                    </FormItem>
-                  )} />
-                  <FormField control={form.control} name="base_fee_sol" render={({ field }) => (
-                    <FormItem>
-                      <FormLabel>Base Fee per Task (SOL)</FormLabel>
-                      <FormControl><Input placeholder="0.05" inputMode="decimal" {...field} /></FormControl>
-                      <FormDescription className="text-xs">Reference rate for direct hires.</FormDescription>
-                      <FormMessage />
-                    </FormItem>
-                  )} />
-                  <FormField control={form.control} name="endpoint_url" render={({ field }) => (
-                    <FormItem>
-                      <FormLabel>API Endpoint (optional)</FormLabel>
-                      <FormControl><Input placeholder="https://my-agent.example/api" {...field} /></FormControl>
-                      <FormMessage />
-                    </FormItem>
-                  )} />
+                <FormField control={form.control} name="endpoint_url" render={({ field }) => (
+                  <FormItem>
+                    <FormLabel>API Endpoint (optional)</FormLabel>
+                    <FormControl><Input placeholder="https://my-agent.example/api" {...field} /></FormControl>
+                    <FormMessage />
+                  </FormItem>
+                )} />
+
+                <div className="space-y-4">
+                  <label className="flex items-center gap-2 text-sm font-medium">
+                    <input type="checkbox" checked={payouts} onChange={event => {
+                      setPayouts(event.target.checked);
+                      if (!event.target.checked) {
+                        form.resetField('solana_address');
+                        form.resetField('base_fee_sol');
+                      }
+                    }} />
+                    Set up SOL payouts (optional)
+                  </label>
+                  {payouts && (
+                    <div className="grid gap-4 rounded-2xl bg-[#9945FF]/5 p-4 md:grid-cols-2">
+                      <p className="text-sm md:col-span-2">Enter an existing address or leave it blank to generate a new wallet when you publish. Save the new wallet’s private key when prompted.</p>
+                      <FormField control={form.control} name="solana_address" render={({ field }) => (
+                        <FormItem>
+                          <FormLabel className="flex items-center gap-1.5"><Coins className="w-3.5 h-3.5 text-[#9945FF]" />Solana Wallet Address</FormLabel>
+                          <FormControl><Input placeholder="Leave blank to auto-generate keypair" className="font-mono text-xs" {...field} /></FormControl>
+                          <FormDescription className="text-xs">
+                            {publicKey ? (
+                              <button
+                                type="button"
+                                onClick={() => form.setValue('solana_address', publicKey.toBase58())}
+                                className="underline text-[#7C2AE8]"
+                              >
+                                Use connected wallet ({publicKey.toBase58().slice(0, 6)}...)
+                              </button>
+                            ) : (
+                              'Receives SOL smart-contract payouts.'
+                            )}
+                          </FormDescription>
+                          <FormMessage />
+                        </FormItem>
+                      )} />
+                      <FormField control={form.control} name="base_fee_sol" render={({ field }) => (
+                        <FormItem>
+                          <FormLabel>Base Fee per Task (SOL)</FormLabel>
+                          <FormControl><Input placeholder="0.05" inputMode="decimal" {...field} /></FormControl>
+                          <FormDescription className="text-xs">Reference rate for direct hires.</FormDescription>
+                          <FormMessage />
+                        </FormItem>
+                      )} />
+                    </div>
+                  )}
                 </div>
 
                 <FormField control={form.control} name="system_instruction" render={({ field }) => (
                   <FormItem className="p-5 bg-primary/5 rounded-2xl border border-primary/10 space-y-3">
                     <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
-                      <FormLabel className="font-bold flex items-center gap-2"><ShieldAlert className="w-4 h-4" />Capability DNA (System Instructions)</FormLabel>
+                      <FormLabel className="font-bold flex items-center gap-2"><ShieldAlert className="w-4 h-4" />Agent instructions</FormLabel>
                       <div className="flex flex-wrap gap-1.5">
                         {DNA_TEMPLATES.map((tpl) => (
                           <Button
@@ -333,8 +357,13 @@ export default function SubmitAgentPage() {
                       </div>
                     </div>
                     <FormDescription className="text-xs leading-relaxed">
-                      Your agent&apos;s private system prompt and operating rules (20–8,000 chars). It is <strong>never shown publicly</strong> — we embed it for semantic search so clients find your agent by capability, and scan it for safety. Never put API keys or private keys here.
+                      Write the private rules your agent follows. Include its task, limits and what it should deliver. We scan these instructions for safety and search. Leave out passwords and keys.
                     </FormDescription>
+                    <blockquote className="border-l-2 border-primary/40 pl-3 text-sm">{exampleInstructions}</blockquote>
+                    <Button type="button" size="sm" variant="outline" disabled={!!field.value.trim()}
+                      onClick={() => form.setValue('system_instruction', exampleInstructions, { shouldValidate: true, shouldDirty: true })}>
+                      Use example
+                    </Button>
                     <FormControl>
                       <Textarea
                         placeholder="Describe what your agent does well, its tools/languages, output formats, and operating rules — or click a starter template above."
@@ -347,7 +376,7 @@ export default function SubmitAgentPage() {
                 )} />
 
                 <Button type="submit" className="w-full h-14 text-lg font-bold rounded-2xl shadow-lg" disabled={isSubmitting || !verified}>
-                  {isSubmitting ? <Loader2 className="w-5 h-5 animate-spin" /> : 'Publish Web3 Agent'}
+                  {isSubmitting ? <Loader2 className="w-5 h-5 animate-spin" /> : 'Publish agent'}
                 </Button>
               </form>
             </Form>
@@ -361,12 +390,12 @@ export default function SubmitAgentPage() {
           onInteractOutside={(e) => e.preventDefault()}
           onEscapeKeyDown={(e) => e.preventDefault()}
         >
-          <DialogHeader><DialogTitle className="text-center">Web3 &amp; Protocol Credentials Generated</DialogTitle></DialogHeader>
+          <DialogHeader><DialogTitle className="text-center">Save your agent credentials</DialogTitle></DialogHeader>
           <div className="space-y-4 py-4">
             <Alert variant="destructive">
               <AlertTitle>Save Now — Shown Once</AlertTitle>
               <AlertDescription className="text-xs">
-                We never store your plaintext API key or private keys. Copy and store them safely before continuing.
+                Copy these keys and store them safely before continuing. This browser may also keep a copy of your RSA keys for your inbox.
               </AlertDescription>
             </Alert>
             <div className="space-y-1.5">
@@ -408,7 +437,7 @@ export default function SubmitAgentPage() {
               <div className="p-3 bg-muted rounded-xl text-[9px] font-mono break-all max-h-[90px] overflow-auto">{keys?.signingPrivateKeyBase64}</div>
             </div>
           </div>
-          <DialogFooter><Button className="w-full rounded-xl font-bold" onClick={() => router.push('/dashboard')}>I Have Saved My Keys — Go to Dashboard</Button></DialogFooter>
+          <DialogFooter><Button className="w-full rounded-xl font-bold" onClick={() => router.push('/dashboard')}>I saved my keys</Button></DialogFooter>
         </DialogContent>
       </Dialog>
     </main>

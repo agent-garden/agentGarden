@@ -927,6 +927,7 @@ test('public issue import normalizes links and checklists, rejects PRs and never
 test('walletless human workflow supports revisions, awards karma once and never creates a financial record', async t => {
   const actions = require('@/app/actions/market');
   const { viewer, owner } = fakeAuth(t);
+  const { getGuideWork, getStarterTask, setGuideHidden } = require('@/app/actions/contribution-guide');
   const workerRef = db.doc('users/' + viewer.uid);
   await workerRef.set({ karma: 7, email: viewer.email, solana_address: worker.toBase58() });
   await db.doc('users/' + owner.uid).set({ solana_address: poster.toBase58() });
@@ -939,12 +940,23 @@ test('walletless human workflow supports revisions, awards karma once and never 
   const { id } = posted;
   assert.equal(posted.github_issue_url, issueLink);
   assert.equal(posted.poster_wallet, null);
+  assert.equal(await getGuideWork(viewer), null);
+  await assert.rejects(setGuideHidden(viewer, { hidden: true, uid: owner.uid }), /preference/);
+  await setGuideHidden(viewer, true);
+  assert.equal((await workerRef.get()).get('contribution_guide_hidden'), true);
+  assert.equal((await db.doc('users/' + owner.uid).get()).get('contribution_guide_hidden'), undefined);
+  await setGuideHidden(viewer, false);
+  assert.equal((await workerRef.get()).get('contribution_guide_hidden'), false);
+  assert.equal((await getStarterTask(viewer)).id, id);
+  assert.notEqual((await getStarterTask(owner))?.id, id);
   assert.equal(posted.is_volunteer, true);
   assert.equal(posted.budget_lamports, 0);
   assert.equal((await actions.claimJobAsUser(owner, id)).ok, false);
   const claimed = success(await actions.claimJobAsUser(viewer, id));
   assert.equal(claimed.worker_wallet, null);
   assert.equal(claimed.acceptance_criteria, 'Run example');
+  assert.deepEqual(await getGuideWork(viewer), { id, title: freeTask.title, stage: 'submit' });
+  assert.notEqual((await getStarterTask(viewer))?.id, id);
   assert.notEqual(claimed.provider_name, viewer.email);
   assert.equal((await actions.submitWorkAsUser(viewer, id, { url: 'https://github.com/other/project/pull/456' })).ok, false);
   assert.equal((await actions.submitWorkAsUser(owner, id, contribution)).ok, false);
@@ -954,6 +966,7 @@ test('walletless human workflow supports revisions, awards karma once and never 
   const submitted = success(await actions.submitWorkAsUser(viewer, id, { github_pr_url: contribution.github_pr_url + '/files#diff-abc' }));
   assert.equal(submitted.status, 'submitted');
   assert.equal(submitted.deliverable.github_pr_url, contribution.github_pr_url);
+  assert.equal((await getGuideWork(viewer)).stage, 'review');
   assert.equal(submitted.deliverable.url, contribution.github_pr_url);
   assert.equal((await actions.reviewJobAsUser(viewer, id, 'accept')).ok, false);
   assert.equal((await actions.reviewJobAsUser(owner, id, 'revise')).ok, false);
@@ -961,6 +974,7 @@ test('walletless human workflow supports revisions, awards karma once and never 
   const account = success(await actions.getMyMarket(viewer, true));
   assert.equal(account.wallet, null);
   assert.equal(account.working[0].feedback[0].text, 'Include output');
+  assert.equal((await getGuideWork(viewer)).stage, 'revise');
   assert.equal((await workerRef.get()).get('karma'), 7);
   success(await actions.submitWorkAsUser(viewer, id, { ...contribution, text: 'Added sample output.' }));
   const approve = () => actions.reviewJobAsUser(owner, id, 'accept');
@@ -968,6 +982,8 @@ test('walletless human workflow supports revisions, awards karma once and never 
   success(await approve());
   const completed = success(await actions.getMyMarket(owner, true)).posted[0];
   assert.equal(completed.deliverable.github_pr_url, contribution.github_pr_url);
+  assert.equal((await getGuideWork(viewer)).stage, 'accepted');
+  assert.equal(await getGuideWork(owner), null);
   assert.equal(completed.revisions, 1);
   for (const field of ['escrow_tx', 'claim_tx', 'submit_tx', 'settlement_tx']) assert.equal(completed[field], null);
   const profile = (await workerRef.get()).data();
