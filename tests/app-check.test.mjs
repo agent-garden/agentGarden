@@ -799,3 +799,99 @@ test('a pending invite and a failed claim refresh have distinct recovery paths',
   assert.equal(await check({ hasProfile: true, isAdmin: true }), 'ready');
   assert.equal(refreshes, 2);
 });
+
+const exchangeDenied = { code: 'appCheck/initial-throttle', customData: { httpStatus: 403 } };
+
+test('only a long App Check exchange throttle offers a reload', () => {
+  const { needsVerificationReload } = fixture().verification;
+  for (const code of ['appCheck/initial-throttle', 'appCheck/throttled', 'appCheck/fetch-status-error']) {
+    for (const httpStatus of [403, 404, 429, 500, 503]) {
+      assert.equal(needsVerificationReload({ code, customData: { httpStatus } }), [403, 404].includes(httpStatus));
+    }
+  }
+  for (const code of ['permission-denied', 'auth/wrong-password', 'appCheck/recaptcha-error', undefined]) {
+    assert.equal(needsVerificationReload({ ...exchangeDenied, code, message: '403' }), false);
+  }
+  assert.equal(needsVerificationReload(new Error('403')), false);
+  assert.equal(needsVerificationReload(null), false);
+});
+
+test('403 persists across downstream errors and remounts without automatic reload or another exchange', async () => {
+  const f = authFixture({ preflight: 'true', firestorePreflight: 'true' });
+  let reloads = 0, reads = 0;
+  f.window.location.reload = () => { reloads++; };
+  f.window.grecaptcha = { enterprise };
+  const stop = f.listen(() => {});
+  const close = f.appCheck.subscribeToRead({ app: f.app }, () => { reads++; return () => {}; }, assert.fail);
+  await f.start(f.app);
+  await flush();
+  f.tokenEvent(f.app, exchangeDenied);
+  const state = f.verification.verificationFor(f.app);
+  assert.equal(state.reloadRequired, true);
+  state.update('blocked'); // A sign-in or listener rejection can follow the exchange.
+  f.tokenEvent(f.app, new Error('another failure'));
+  let snapshot;
+  const unsubscribe = f.verification.listenToVerification(f.app, next => { snapshot = next; });
+  assert.equal(snapshot.reloadRequired, true);
+  assert.equal(snapshot.waiting, true);
+  assert.match(f.verification.actionFailureHint(f.app, { code: 'permission-denied' }), /reload/);
+  for (const event of ['online', 'focus']) f.window.dispatchEvent(new Event(event));
+  f.document.dispatchEvent(new Event('visibilitychange'));
+  await state.retry(); // A stale click must never repeat the exchange.
+  assert.equal(state.status, 'blocked');
+  assert.equal(reloads, 0);
+  assert.deepEqual(f.starts, []);
+  assert.equal(reads, 0);
+  f.tokenEvent(f.app);
+  assert.equal(snapshot.reloadRequired, false);
+  assert.equal(snapshot.waiting, false);
+  assert.deepEqual(f.starts, [true]);
+  assert.equal(reads, 1);
+  unsubscribe();
+  stop();
+  close();
+});
+
+test('forced refresh 403 with a cached token never unblocks the rejected read', async () => {
+  const f = await readFixture({ blocked: false });
+  f.failures[0]({ code: 'permission-denied', message: 'Invalid App Check token' });
+  const state = f.verification.verificationFor(f.app);
+  const refresh = state.retry();
+  f.tokenEvent(f.app, exchangeDenied, true);
+  await refresh;
+  await flush();
+  assert.equal(state.status, 'blocked');
+  assert.equal(state.reloadRequired, true);
+  assert.equal(f.failures.length, 1);
+  f.stop();
+});
+
+test('a retry during the widget cooldown waits once and yields to earlier SDK recovery', async () => {
+  for (const outcome of ['retry', 'recovered', 'denied', 'failed']) {
+    const f = fixture(), app = {};
+    f.window.grecaptcha = { enterprise: { ...enterprise, execute: () => new Promise(() => {}) } };
+    await f.start(app);
+    const state = f.verification.verificationFor(app);
+    const request = f.providers[0].getToken();
+    assert.equal(f.expire(), 10_000);
+    await assert.rejects(request, /timed out/);
+    f.tokenEvent(app, new Error('timed out'));
+    f.advance(5_000);
+    await state.retry();
+    await state.retry();
+    f.tokenEvent(app, new Error('cooling down'));
+    assert.equal(state.status, 'checking');
+    assert.equal(f.timers.size, 1);
+    if (outcome === 'retry') {
+      assert.equal(f.expire(), 26_000);
+      assert.equal(state.status, 'checking');
+    } else if (outcome === 'recovered' || outcome === 'failed') {
+      f.advance(25_000); // SDK refresh at the end of cooldown wins the race.
+    }
+    f.tokenEvent(app, outcome === 'denied' ? exchangeDenied : outcome === 'failed' ? new Error('offline') : undefined);
+    await flush();
+    assert.equal(f.timers.size, 0);
+    assert.equal(state.status, ['denied', 'failed'].includes(outcome) ? 'blocked' : 'ready');
+    assert.equal(state.reloadRequired, outcome === 'denied');
+  }
+});
