@@ -148,3 +148,26 @@ test('role changes are server-only and revocations are private to the affected a
   await assertFails(setDoc(doc(boss, 'roles_admin/alice'), { role: 'admin' }));
   await assertSucceeds(getDocs(collection(boss, 'users')));
 });
+
+test('admin history is server-only even for the actor and cannot be altered or listed by clients', async () => {
+  await seed(db => setDoc(doc(db, 'admin_history/event'), { actor_uid: 'boss', action: 'approve_invite', outcome: 'approved' }));
+  for (const client of [anon(), as('alice'), as('boss', { admin: true })]) {
+    const ref = doc(client, 'admin_history/event');
+    await assertFails(getDoc(ref));
+    await assertFails(getDocs(collection(client, 'admin_history')));
+    await assertFails(setDoc(doc(client, 'admin_history/forged'), { outcome: 'approved' }));
+    await assertFails(updateDoc(ref, { outcome: 'failed' }));
+    await assertFails(deleteDoc(ref));
+  }
+});
+
+test('admin clients cannot bypass audited approval, quota and refill actions', async () => {
+  const client = as('boss', { admin: true });
+  const ref = await addDoc(collection(anon(), 'invite_requests'), { name: 'Gardener', email: 'one@example.test', status: 'pending' });
+  const request = doc(client, ref.path);
+  await assertSucceeds(getDoc(request));
+  await assertFails(updateDoc(request, { status: 'approved', generated_code: 'FAKE' }));
+  await assertFails(deleteDoc(request));
+  await assertFails(updateDoc(doc(client, 'users/alice'), { monthly_invite_limit: 1000 }));
+  await assertFails(updateDoc(doc(client, 'users/alice'), { invites_remaining: 1000 }));
+});
