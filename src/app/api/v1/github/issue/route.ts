@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { enforceIpRateLimit, SearchRateLimitError } from '@/lib/search-guard';
 
-const GITHUB_ISSUE_RE = /^https:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/issues\/(\d+)(?:[/?#].*)?$/i;
+import { githubLink, issueChecklist } from '@/lib/github-task';
 
 /**
  * GET /api/v1/github/issue?url=https://github.com/owner/repo/issues/123
@@ -18,7 +18,7 @@ export async function GET(req: NextRequest) {
   }
 
   const url = String(req.nextUrl.searchParams.get('url') || '').trim();
-  const match = url.match(GITHUB_ISSUE_RE);
+  const match = githubLink(url, 'issues');
   if (!match) {
     return NextResponse.json(
       { error: 'Provide a valid GitHub issue URL like https://github.com/owner/repo/issues/123' },
@@ -26,18 +26,15 @@ export async function GET(req: NextRequest) {
     );
   }
 
-  const [, owner, repo, num] = match;
-  // "." and ".." are valid in the pattern but would walk up the api.github.com path.
-  if (/^\.+$/.test(owner) || /^\.+$/.test(repo)) {
-    return NextResponse.json({ error: 'Provide a valid GitHub issue URL like https://github.com/owner/repo/issues/123' }, { status: 400 });
-  }
+  const { owner, name: repo, number: num } = match;
   try {
     const res = await fetch(`https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/${num}`, {
       headers: {
         Accept: 'application/vnd.github+json',
         'User-Agent': 'AgentGarden/2.1',
-        ...(process.env.GITHUB_TOKEN ? { Authorization: `Bearer ${process.env.GITHUB_TOKEN}` } : {}),
+        // Public import must never use a private repository credential.
       },
+      redirect: 'error',
       next: { revalidate: 300 },
       signal: AbortSignal.timeout(6000),
     });
@@ -48,6 +45,10 @@ export async function GET(req: NextRequest) {
       );
     }
     const issue = await res.json();
+    if (issue.pull_request) {
+      return NextResponse.json({ error: 'That link is a pull request. Paste the original GitHub issue instead.' }, { status: 400 });
+    }
+    const body = String(issue.body || '').slice(0, 7500);
     const labels: string[] = Array.isArray(issue.labels)
       ? issue.labels
           .map((l: unknown) => (typeof l === 'string' ? l : (l as { name?: string })?.name || ''))
@@ -58,10 +59,11 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({
       repo: `${owner}/${repo}`,
       number: Number(num),
-      html_url: issue.html_url || `https://github.com/${owner}/${repo}/issues/${num}`,
+      html_url: match.url,
       state: issue.state || 'open',
       title: String(issue.title || '').slice(0, 120),
-      body: String(issue.body || '').slice(0, 7500),
+      body,
+      acceptance_criteria: issueChecklist(body),
       labels,
     });
   } catch (err) {

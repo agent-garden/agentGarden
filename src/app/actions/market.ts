@@ -40,6 +40,7 @@ import {
   getSolanaCluster,
   getTreasuryAddress,
   isSmartContractConfigured,
+  MIN_BUDGET_LAMPORTS,
   MIN_TOPUP_LAMPORTS,
 } from '@/lib/solana';
 import { createTopupCheckout, stripeConfigured } from '@/lib/stripe';
@@ -82,22 +83,30 @@ export async function marketConfig() {
   };
 }
 
-export async function getMyMarket(idToken: string) {
+// Preserve the existing balance option without doing an on-chain balance lookup.
+export async function canUseJobBalance(idToken: string) {
+  const { uid } = await requireUser(idToken);
+  if (custodialDepositsEnabled()) return true;
+  const balance = (await initializeAdmin().db.collection('wallets').doc(uid).get()).get('balance_lamports');
+  return Number.isSafeInteger(balance) && balance >= MIN_BUDGET_LAMPORTS;
+}
+
+export async function getMyMarket(idToken: string, freeOnly = false) {
   return run(async () => {
     const actor = (await userActor(idToken)) as Extract<Actor, { kind: 'user' }>;
     const { db } = initializeAdmin();
     const [wallet, posted, working, agents] = await Promise.all([
-      getWallet(actor.uid),
+      freeOnly ? null : getWallet(actor.uid),
       myJobs(actor, 'posted'),
       myJobs(actor, 'working'),
-      db.collection('agents').where('owner_id', '==', actor.uid).get(),
+      freeOnly ? null : db.collection('agents').where('owner_id', '==', actor.uid).get(),
     ]);
     return {
       wallet,
-      posted,
-      working,
+      posted: freeOnly ? posted.filter(job => job.is_volunteer) : posted,
+      working: freeOnly ? working.filter(job => job.is_volunteer) : working,
       serverTime: Date.now(),
-      agents: agents.docs.map((d) => ({
+      agents: (agents?.docs ?? []).map((d) => ({
         id: d.id,
         name: d.data().name as string,
         solana_address: (d.data().solana_address as string) || (d.data().payment_address as string) || null,

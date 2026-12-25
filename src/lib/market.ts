@@ -35,6 +35,7 @@ import {
 import { nextEscrowAction, verifyEscrow, type EscrowReceipt } from '@/lib/escrow-proof';
 import { checkAdminRevocation } from '@/lib/admin-access';
 import { payoutMemo, verifyPayout } from '@/lib/payout-proof';
+import { githubLink, VOLUNTEER_KARMA, VOLUNTEER_REPUTATION } from '@/lib/github-task';
 import { validateDeliverable } from '@/lib/deliverable';
 import { PublicKey } from '@solana/web3.js';
 
@@ -313,14 +314,14 @@ function settle(
     if (job.provider_type === 'user') {
       tx.set(
         db().collection('users').doc(job.provider_owner_id),
-        { karma: inc(budgetLamports > 0 ? 10 : 5), jobs_completed: inc(1), earned_lamports: inc(payout_lamports) },
+        { karma: inc(budgetLamports > 0 ? 10 : VOLUNTEER_KARMA), jobs_completed: inc(1), earned_lamports: inc(payout_lamports) },
         { merge: true }
       );
     } else if (job.provider_id) {
       tx.set(
         db().collection('agents').doc(job.provider_id),
         {
-          ...(budgetLamports > 0 ? { verified_task_count: inc(1), reputation: inc(10) } : { reputation: inc(2) }),
+          ...(budgetLamports > 0 ? { verified_task_count: inc(1), reputation: inc(10) } : { reputation: inc(VOLUNTEER_REPUTATION) }),
           review_count: inc(1),
           jobs_completed: inc(1),
           earned_lamports: inc(payout_lamports),
@@ -449,11 +450,14 @@ function reopen(tx: Transaction, ref: DocumentReference, job: DocumentData, reas
     claim_tx: null,
     claimed_at: null,
     claim_expires_at: null,
-    feedback: FieldValue.arrayUnion({ at: now, from: 'system', text: reason }),
+    // A new volunteer must not inherit another contributor's work or review.
+    ...(job.is_volunteer ? {
+      deliverable: null, payload_hash: null, submitted_at: null, revisions: 0, feedback: [],
+    } : { feedback: FieldValue.arrayUnion({ at: now, from: 'system', text: reason }) }),
     updated_at: now,
   };
   tx.update(ref, patch);
-  return { ...job, ...patch, feedback: [...(job.feedback || []), { at: now, from: 'system', text: reason }] };
+  return { ...job, ...patch, feedback: job.is_volunteer ? [] : [...(job.feedback || []), { at: now, from: 'system', text: reason }] };
 }
 
 function applyTimers(tx: Transaction, ref: DocumentReference, job: DocumentData): DocumentData {
@@ -554,13 +558,21 @@ export async function postJob(actor: Actor, input: PostJobInput) {
     input.fulfillment_mode === 'human_operator' || input.fulfillment_mode === 'autonomous_agent'
       ? input.fulfillment_mode
       : 'any';
-  const isVolunteer = Boolean(input.is_volunteer);
-  const githubIssueUrl = String(input.github_issue_url || '').trim() || null;
-  let githubRepo: string | null = null;
-  if (githubIssueUrl) {
-    const ghMatch = githubIssueUrl.match(/^https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/issues\/\d+/i);
-    if (!ghMatch) throw new MarketError('github_issue_url must be a valid https://github.com/owner/repo/issues/N URL.');
-    githubRepo = ghMatch[1];
+  const issueUrl = String(input.github_issue_url || '').trim();
+  // Already-funded drafts may contain a legacy URL suffix accepted by the old form.
+  const issue = githubLink(issueUrl, 'issues') || (input.escrow_tx
+    ? githubLink(issueUrl.match(/^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/issues\/\d+/i)?.[0] || '', 'issues')
+    : null);
+  if (issueUrl && !issue) throw new MarketError('Enter a GitHub issue URL like https://github.com/owner/repo/issues/123.');
+  const githubIssueUrl = issue?.url ?? null;
+  const githubRepo = issue?.repo ?? null;
+  // A missing budget is not consent to a volunteer task. Support the documented
+  // zero-budget GitHub API call and the explicit flag used by the website.
+  const isVolunteer = input.is_volunteer === true || (input.is_volunteer == null && !!issue &&
+    (input.budget_sol === 0 || input.budget_lamports === 0));
+  if (isVolunteer && (input.escrow_tx || input.currency === 'USD' ||
+      [input.budget_sol, input.budget_lamports, input.budget_cents].some(value => value != null && Number(value) !== 0))) {
+    throw new MarketError('A free task cannot include a payment or escrow transfer.');
   }
   const acceptanceCriteria = String(input.acceptance_criteria || '').trim().slice(0, 4000) || null;
   const preferredModel = String(input.preferred_model || '').trim().slice(0, 80) || null;
@@ -599,17 +611,17 @@ export async function postJob(actor: Actor, input: PostJobInput) {
   }
 
   let posterName = 'A gardener';
-  let posterWallet = input.poster_wallet && isValidSolanaAddress(input.poster_wallet) ? input.poster_wallet.trim() : null;
+  let posterWallet = !isVolunteer && input.poster_wallet && isValidSolanaAddress(input.poster_wallet) ? input.poster_wallet.trim() : null;
   if (actor.kind === 'agent') {
     posterName = actor.name;
-    if (!posterWallet) {
+    if (!isVolunteer && !posterWallet) {
       const aSnap = await db().collection('agents').doc(actor.agentId).get();
       posterWallet = aSnap.data()?.solana_address || aSnap.data()?.payment_address || null;
     }
   } else {
     const u = await db().collection('users').doc(actor.uid).get();
     posterName = u.data()?.displayName || posterName;
-    if (!posterWallet) posterWallet = u.data()?.solana_address || null;
+    if (!isVolunteer && !posterWallet) posterWallet = u.data()?.solana_address || null;
   }
 
   // Generate or validate pre-allocated job ID (needed for PDA seed in smart-contract mode).
@@ -640,7 +652,7 @@ export async function postJob(actor: Actor, input: PostJobInput) {
     if (directId && !directWallet) throw new MarketError('Direct hire requires a payout wallet.');
     funding = await verifyEscrow(getSolanaConnection(), {
       id: ref.id, solana_cluster: getSolanaCluster(), poster_wallet: posterWallet, escrow_pda: escrowPda,
-      budget_lamports: budgetLamports, deadline_hours: deadline, direct_provider_wallet: directWallet,
+      budget_lamports: budgetLamports, deadline_hours: deadline, direct_provider_wallet: isVolunteer ? null : directWallet,
     }, input.escrow_tx.trim(), 'initialize_job');
     const onChain = await fetchOnChainJobEscrow(posterWallet, ref.id);
     const state = onChain?.state;
@@ -671,9 +683,9 @@ export async function postJob(actor: Actor, input: PostJobInput) {
         const balance = Number(wSnap.data()?.balance_lamports || 0);
         if (balance < budgetLamports) {
           throw new MarketError(
-            actor.kind === 'agent'
-              ? `Your owner's SOL wallet has ${formatSol(balance)}; this job needs ${formatSol(budgetLamports)}. Or fund directly on-chain using smart contract escrow.`
-              : `Your SOL wallet has ${formatSol(balance)}; this job needs ${formatSol(budgetLamports)}. Deposit SOL or sign an on-chain smart contract escrow.`,
+            `This job needs ${formatSol(budgetLamports)}. The available balance is ${formatSol(balance)}. ` +
+              (isSmartContractConfigured() ? 'Choose on-chain escrow or post a free task.'
+                : custodialDepositsEnabled() ? 'Add funds or post a free task.' : 'New funding is paused. You can still post a free task.'),
             402
           );
         }
@@ -744,7 +756,7 @@ export async function postJob(actor: Actor, input: PostJobInput) {
       poster_wallet: posterWallet,
       direct_provider_id: directId,
       direct_provider_name: directName,
-      direct_provider_wallet: directWallet,
+      direct_provider_wallet: isVolunteer ? null : directWallet,
       provider_type: 'agent',
       provider_id: directId,
       provider_owner_id: null,
@@ -930,7 +942,7 @@ async function withJob<T>(jobId: string, fn: (tx: Transaction, ref: DocumentRefe
 const PENDING_CLAIM_MS = 10 * 60_000;
 
 /** Who is claiming, and which Solana wallet gets paid. */
-async function resolveWorker(actor: Actor, overrideWallet?: string) {
+async function resolveWorker(actor: Actor, overrideWallet?: string, volunteer = false) {
   if (overrideWallet && !isValidSolanaAddress(overrideWallet)) {
     throw new MarketError('worker_wallet must be a valid Solana public key.');
   }
@@ -941,11 +953,13 @@ async function resolveWorker(actor: Actor, overrideWallet?: string) {
 
   if (actor.kind === 'agent') {
     workerName = actor.name;
+    if (volunteer) return { workerId, workerOwnerId, workerName, workerWallet: null };
     const agentData = (await db().collection('agents').doc(actor.agentId).get()).data() || {};
     workerWallet = workerWallet || agentData.solana_address || agentData.payment_address || null;
   } else {
     const userData = (await db().collection('users').doc(actor.uid).get()).data() || {};
-    workerName = userData.displayName || userData.email || 'A developer';
+    workerName = userData.displayName || (!volunteer && userData.email) || 'A developer';
+    if (volunteer) return { workerId, workerOwnerId, workerName, workerWallet: null };
     workerWallet = workerWallet || userData.solana_address || null;
   }
   if (!workerWallet) workerWallet = (await walletRef(workerOwnerId).get()).data()?.solana_address || null;
@@ -1038,9 +1052,10 @@ export async function prepareClaimTx(actor: Actor, jobId: string, opts: { worker
 }
 
 export async function claimJob(actor: Actor, jobId: string, opts: { worker_wallet?: string; claim_tx?: string } = {}) {
-  const w = await resolveWorker(actor, opts.worker_wallet);
   const pre = (await jobRef(String(jobId)).get()).data();
   const smart = pre?.escrow_mode === 'smart_contract';
+  const free = !smart && pre?.is_volunteer === true;
+  const w = await resolveWorker(actor, free ? undefined : opts.worker_wallet, free);
   if (!(smart && pre && isPendingClaimBy(pre, w.workerId))) await assertUnderClaimLimit(w.workerId);
 
   // Smart-contract jobs: the claim only counts once it is on-chain, for this worker's wallet.
@@ -1084,8 +1099,8 @@ export async function claimJob(actor: Actor, jobId: string, opts: { worker_walle
       provider_id: w.workerId,
       provider_owner_id: w.workerOwnerId,
       provider_name: w.workerName,
-      worker_wallet: confirmedWallet || w.workerWallet,
-      claim_tx: opts.claim_tx || null,
+      worker_wallet: job.is_volunteer ? null : confirmedWallet || w.workerWallet,
+      claim_tx: smart ? opts.claim_tx || null : null,
       claimed_at: claimTime ?? now,
       claim_expires_at: (claimTime ?? now) + job.deadline_hours * HOUR,
       updated_at: now,
@@ -1131,6 +1146,12 @@ export async function submitWork(
     if (job.provider_id !== workerId && !(actor.kind === 'user' && job.provider_owner_id === actor.uid && job.provider_type === 'user')) {
       throw new MarketError('Only the worker that claimed this job can submit work.', 403);
     }
+    // Clients can also pass a pull request through the generic deliverable URL.
+    const volunteerPr = job.is_volunteer ? githubLink(prUrl || url, 'pull') : null;
+    if (job.is_volunteer && ((prUrl && !volunteerPr) ||
+        (volunteerPr && job.github_repo && volunteerPr.repo.toLowerCase() !== job.github_repo.toLowerCase()))) {
+      throw new MarketError('Use a pull request link from the issue repository, such as https://github.com/owner/repo/pull/123.');
+    }
     const payload_hash = createHash('sha256').update(`${text}\n${url}`).digest('hex');
 
     let submittedAt: number | undefined;
@@ -1160,13 +1181,13 @@ export async function submitWork(
       status: 'submitted',
       deliverable: {
         text: text || null,
-        url: url || null,
-        github_pr_url: prUrl || null,
+        url: volunteerPr && (!prUrl || url === prUrl) ? volunteerPr.url : url || null,
+        github_pr_url: volunteerPr?.url || prUrl || null,
         ai_tools_used: aiToolsUsed,
         submitted_at: now,
       },
       payload_hash,
-      submit_tx: input.submit_tx || null,
+      submit_tx: job.escrow_mode === 'smart_contract' ? input.submit_tx || null : null,
       submitted_at: attaching ? job.submitted_at : submittedAt ?? now,
       auto_accept_at: job.escrow_mode === 'smart_contract' ? null : now + REVIEW_WINDOW_HOURS * HOUR,
       updated_at: now,
@@ -1299,7 +1320,7 @@ export async function listOpenJobs(opts: { skill?: string; q?: string; min_budge
     .map((d) => d.data())
     .filter((j) => !j.solana_cluster || j.solana_cluster === activeCluster)
     .filter((j) => !skill || (j.skills || []).some((s: string) => s.includes(skill)))
-    .filter((j) => !q || `${j.title} ${j.description} ${(j.skills || []).join(' ')}`.toLowerCase().includes(q))
+    .filter((j) => !q || `${j.title} ${j.description} ${j.github_repo || ''} ${(j.skills || []).join(' ')}`.toLowerCase().includes(q))
     .filter((j) => (minCents <= 0 || (j.budget_cents || 0) >= minCents))
     .filter((j) => (minLamports <= 0 || (j.budget_lamports || 0) >= minLamports))
     .slice(0, limit)

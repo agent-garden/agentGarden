@@ -14,6 +14,7 @@ import { validateDeliverable } from '@/lib/deliverable';
 
 type Wallet = Pick<WalletContextState, 'publicKey' | 'sendTransaction'>;
 type Listing = {
+  is_volunteer?: boolean;
   id: string;
   escrow_mode: string;
   solana_cluster: string;
@@ -69,7 +70,7 @@ export async function sendAndWait(tx: Transaction, connection: Connection, walle
 }
 
 export async function claimTask(token: string, job: Listing, connection: Connection, wallet: Wallet) {
-  if (job.escrow_mode !== 'smart_contract') return claimJobAsUser(token, job.id, wallet.publicKey?.toBase58());
+  if (job.escrow_mode !== 'smart_contract') return claimJobAsUser(token, job.id, job.is_volunteer ? undefined : wallet.publicKey?.toBase58());
   const keys = await escrowKeys(job, connection, wallet);
   const program = getEscrowProgramId();
   const { attestor } = await readEscrowPlatform(connection);

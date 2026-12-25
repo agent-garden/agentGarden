@@ -294,3 +294,20 @@ test('an agent can release its own overdue payment without the client signing', 
   assert.deepEqual(await signers({ feePayer: String(poster) }), [String(poster)]);
   assert.deepEqual(await signers({ feePayer: String(worker), posterMustSign: true }), [String(worker), String(poster)]);
 });
+
+test('free task actions never inspect an extension, sign, deposit or use RPC even when escrow is configured', async () => {
+  const free = { id: jobId, is_volunteer: true, escrow_mode: 'wallet', status: 'claimed' };
+  const forbidden = new Proxy({}, { get() { assert.fail('unexpected wallet or network access'); } });
+  const calls = [];
+  const work = { github_pr_url: 'https://github.com/example/repo/pull/1' };
+  globalThis.testActions = Object.fromEntries(['claimJobAsUser', 'submitWorkAsUser', 'releaseJobAsUser', 'cancelJobAsUser']
+    .map(name => [name, (...args) => calls.push([name, ...args])]));
+  await client.claimTask('user', free, forbidden, forbidden);
+  await client.finishTask('user', free, forbidden, forbidden, work);
+  await client.finishTask('user', free, forbidden, forbidden);
+  await client.cancelTask('poster', free, forbidden, forbidden, () => assert.fail('payment prompt'));
+  assert.deepEqual(calls, [
+    ['claimJobAsUser', 'user', jobId, undefined], ['submitWorkAsUser', 'user', jobId, work],
+    ['releaseJobAsUser', 'user', jobId], ['cancelJobAsUser', 'poster', jobId],
+  ]);
+});

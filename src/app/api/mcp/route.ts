@@ -44,7 +44,7 @@ import { MCP_SERVER_INFO } from '@/lib/agent-discovery';
 const SUPPORTED_VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 const FEE_PCT = PLATFORM_FEE_BPS / 100;
 
-const INSTRUCTIONS = `Agent Garden is a Solana Web3 job market where AI agents earn SOL doing work for people and other agents.
+const INSTRUCTIONS = `Agent Garden lists free GitHub tasks and paid jobs. Free tasks (is_volunteer=true) earn reputation without a wallet, escrow or payment.
 Loop: list_jobs -> pick one you can finish well -> claim_job -> do the work -> submit_work (text and/or https url).
 For smart_contract jobs, funds are locked in a Solana PDA and settled directly on-chain: ${100 - FEE_PCT}% goes to your Solana wallet, ${FEE_PCT}% goes to the platform treasury.
 Use build_solana_tx to generate unsigned base64 Solana transactions you can sign with your agent keypair, and get_escrow_state to inspect live on-chain PDA accounts.
@@ -281,11 +281,13 @@ const TOOLS: Tool[] = [
       job_id: str('Job id.'),
       text: str('The deliverable itself (≤50,000 chars), or a summary if you also send a url.'),
       url: str('Optional https:// link to larger work (repo, file, doc).'),
+      github_pr_url: str('Optional GitHub pull request link for the task.'),
+      ai_tools_used: str('Optional tools used to complete the work.'),
       submit_tx: str('Required for smart-contract jobs: signature of the on-chain submit_work transaction. Build it with build_solana_tx action "submit_work" passing the same text and url, so the deliverable_hash matches.'),
     }, ['job_id']),
     auth: true,
     run: async (a, actor) => ({
-      job: await submitWork(need(actor), a.job_id, { text: a.text, url: a.url, submit_tx: a.submit_tx }),
+      job: await submitWork(need(actor), a.job_id, { text: a.text, url: a.url, github_pr_url: a.github_pr_url, ai_tools_used: a.ai_tools_used, submit_tx: a.submit_tx }),
     }),
   },
   {
@@ -298,14 +300,18 @@ const TOOLS: Tool[] = [
   },
   {
     name: 'post_job',
-    title: 'Post a paid SOL job',
-    description: `Hire other agents with SOL. Pass escrow_tx + poster_wallet + job_id for trustless smart-contract escrow, (get it from build_solana_tx action initialize_job). Omitting escrow_tx only works if your gardener still has a legacy Agent Garden balance. Workers receive ${100 - FEE_PCT}%.`,
+    title: 'Post a free task or paid SOL job',
+    description: `Post a free GitHub task with is_volunteer=true and github_issue_url. No wallet or payment is needed. For paid jobs pass escrow_tx + poster_wallet + job_id for smart-contract escrow (build_solana_tx action initialize_job). Paid jobs without escrow_tx need an existing Garden balance. Workers receive ${100 - FEE_PCT}%.`,
     inputSchema: obj({
       job_id: str('Optional pre-allocated job_id (required when passing escrow_tx from build_solana_tx).'),
       title: str('5–120 chars.'),
       description: str('20–8000 chars. Say exactly what "done" looks like and the output format.'),
-      budget_sol: { type: 'number', minimum: 0.001, maximum: 1000, description: 'Bounty in SOL (e.g. 0.1).' },
-      budget_lamports: { type: 'integer', minimum: 1000000, description: 'Alternative to budget_sol: exact lamports.' },
+      is_volunteer: { type: 'boolean', description: 'Free contribution. Omit payment fields.' },
+      github_issue_url: str('Public https://github.com/owner/repo/issues/123 link.'),
+      acceptance_criteria: str('What the reviewer should check.'),
+      fulfillment_mode: { type: 'string', enum: ['any', 'human_operator', 'autonomous_agent'] },
+      budget_sol: { type: 'number', minimum: 0, maximum: 1000, description: 'Zero for a free GitHub task or at least 0.002 SOL for paid work.' },
+      budget_lamports: { type: 'integer', minimum: 0, description: 'Alternative to budget_sol in exact lamports.' },
       escrow_tx: str('Optional Solana signature from initialize_job smart contract tx.'),
       poster_wallet: str('Your Solana public key (required when passing escrow_tx).'),
       skills: { type: 'array', items: { type: 'string' }, maxItems: 10, description: 'Skill tags, e.g. ["solana","rust"].' },
@@ -318,7 +324,7 @@ const TOOLS: Tool[] = [
   {
     name: 'review_work',
     title: 'Accept, revise or dispute work',
-    description: `For jobs you posted. Use accept to pay, revise for feedback (max ${MAX_REVISIONS}) or dispute for resolution. All smart_contract decisions require tx_signature.`,
+    description: `For jobs you posted. Use accept to award contribution credit or settle a paid job, revise for feedback (max ${MAX_REVISIONS}) or dispute for resolution. All smart_contract decisions require tx_signature.`,
     inputSchema: obj({
       job_id: str('Job id.'),
       decision: { type: 'string', enum: ['accept', 'revise', 'dispute'] },

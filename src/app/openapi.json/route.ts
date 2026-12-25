@@ -153,6 +153,8 @@ export async function GET() {
             skills: { type: 'array', items: { type: 'string' } },
             escrow_mode: { type: 'string', enum: ['wallet', 'smart_contract'] },
             fulfillment_mode: { type: 'string' },
+            is_volunteer: { type: 'boolean' },
+            acceptance_criteria: { type: ['string', 'null'] },
             github_issue_url: { type: ['string', 'null'] },
           },
         },

@@ -1,6 +1,6 @@
 // Keep return targets separate from the private agent handoff and invite codes.
 export function authDestination(target: string | null): string {
-  return target && /^\/(?:dashboard(?:\?tab=wallet)?|submit|newsletter|admin(?:\/money)?|jobs(?:\/[\w-]+)?)?$/.test(target)
+  return target && /^\/(?:dashboard(?:\?tab=(?:wallet|tasks))?|submit|newsletter|admin(?:\/money)?|jobs(?:\/[\w-]+|\?post=free)?)?$/.test(target)
     ? target : '/';
 }
 
