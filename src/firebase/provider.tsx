@@ -155,11 +155,19 @@ export function VerificationNotice({ app, signIn = false, rejected = false }: {
     <div role="alert" className={signIn
       ? 'mb-4 rounded-xl border bg-background p-4 text-sm'
       : 'fixed bottom-4 left-1/2 z-50 w-[calc(100%-2rem)] max-w-md -translate-x-1/2 rounded-xl border bg-background p-4 text-sm shadow-lg'}>
-      <p>Browser verification is unavailable. Allow reCAPTCHA for Agent Garden and check your connection.</p>
+      {state.reloadRequired ? (
+        <p>Verification is paused on this page. Save any unsent work before reloading. If this keeps happening, allow reCAPTCHA and try again later.</p>
+      ) : (
+        <p>Browser verification is unavailable. Allow reCAPTCHA for Agent Garden and check your connection.</p>
+      )}
       {signIn && <p className="mt-1">If you were signed in, you may need to sign in again.</p>}
       <Button type="button" variant="outline" size="sm" className="mt-3"
-        disabled={state.status === 'checking'} onClick={() => verification.retry?.()}>
-        {state.status === 'checking' ? 'Verifying…' : 'Retry verification'}
+        disabled={state.status === 'checking'} onClick={() => {
+          // Only an explicit click on the labeled button may discard the page.
+          if (state.reloadRequired && verification.reloadRequired) window.location.reload();
+          else void verification.retry?.();
+        }}>
+        {state.reloadRequired ? 'Reload to verify' : state.status === 'checking' ? 'Verifying…' : 'Retry verification'}
       </Button>
     </div>
   );

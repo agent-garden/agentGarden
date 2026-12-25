@@ -1,13 +1,16 @@
 import type { FirebaseApp } from 'firebase/app';
 import type { AppCheckToken, ReCaptchaEnterpriseProvider } from 'firebase/app-check';
 import { disableNetwork, enableNetwork, type Firestore, type FirestoreError } from 'firebase/firestore';
-import { isAppCheckRejection, verificationFor } from './verification';
+import { isAppCheckRejection, needsVerificationReload, verificationFor } from './verification';
 
 const startup = new WeakMap<FirebaseApp, Promise<void>>();
 const registered = new WeakSet<FirebaseApp>();
 const startupTimeoutMs = 5_000;
 const retryIntervalMs = 30_000;
 const tokenTimeoutMs = 10_000;
+// Firebase 11 also schedules its first retry at 30 seconds. Let its token
+// event settle first so a user retry doesn't force a second exchange.
+const retryGraceMs = 1_000;
 let ready: Promise<void> | undefined;
 let ownedScript: { element: HTMLScriptElement; pending: boolean } | undefined;
 
@@ -67,8 +70,12 @@ function monitoringProvider(Enterprise: typeof ReCaptchaEnterpriseProvider, site
   return new class extends Base {
     private retryAfter = 0;
 
+    get retryDelay() {
+      return Math.max(0, this.retryAfter - Date.now());
+    }
+
     override async getToken() {
-      if (Date.now() < this.retryAfter) throw new Error('App Check request cooling down');
+      if (this.retryDelay > 0) throw new Error('App Check request cooling down');
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
         return await Promise.race([
@@ -93,9 +100,13 @@ function monitor(app: FirebaseApp, siteKey: string, release: () => void) {
   let retryAfter = 0;
   let scheduled: ReturnType<typeof setTimeout> | undefined;
 
-  function stopRecovery() {
+  function clearScheduledRetry() {
     clearTimeout(scheduled);
     scheduled = undefined;
+  }
+
+  function stopRecovery() {
+    clearScheduledRetry();
     window.removeEventListener('online', retry);
     window.removeEventListener('focus', retry);
     document.removeEventListener('visibilitychange', retry);
@@ -137,8 +148,9 @@ function monitor(app: FirebaseApp, siteKey: string, release: () => void) {
     try {
       const [sdk] = await Promise.all([import('firebase/app-check'), loading]);
       if (current !== loading) return;
+      const provider = monitoringProvider(sdk.ReCaptchaEnterpriseProvider, siteKey);
       const check = sdk.initializeAppCheck(app, {
-        provider: monitoringProvider(sdk.ReCaptchaEnterpriseProvider, siteKey),
+        provider,
         isTokenAutoRefreshEnabled: true,
       });
       registered.add(app);
@@ -148,17 +160,33 @@ function monitor(app: FirebaseApp, siteKey: string, release: () => void) {
       // A failed forced refresh can also emit the old cached token. In that
       // case defer to the public getToken result before resuming any reads.
       sdk.onTokenChanged(check, () => {
-        if (!refreshing) state.update('ready');
-      }, () => state.update('blocked'));
+        if (refreshing) return;
+        clearScheduledRetry();
+        state.update('ready');
+      }, error => {
+        if (scheduled && provider.retryDelay > 0 && !needsVerificationReload(error)) return;
+        clearScheduledRetry();
+        state.update('blocked', error);
+      });
       state.retry = async () => {
-        if (refreshing || state.status === 'ready') return;
-        refreshing = true;
+        if (refreshing || scheduled || state.reloadRequired || state.status === 'ready') return;
         state.update('checking');
+        // A timed-out widget has a short local cooldown. Honor one explicit
+        // retry after it expires, unless the SDK recovers on its own first.
+        const delay = provider.retryDelay;
+        if (delay > 0) {
+          scheduled = setTimeout(() => {
+            scheduled = undefined;
+            void state.retry?.();
+          }, delay + retryGraceMs);
+          return;
+        }
+        refreshing = true;
         try {
           await sdk.getToken(check, true);
           state.update('ready');
-        } catch {
-          state.update('blocked');
+        } catch (error) {
+          state.update('blocked', error);
         } finally {
           refreshing = false;
         }
