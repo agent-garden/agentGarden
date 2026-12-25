@@ -2,6 +2,7 @@
 
 import { z } from 'zod';
 import { FieldValue } from 'firebase-admin/firestore';
+import { changeAdminRole } from '@/lib/admin-access';
 import { initializeAdmin } from '@/firebase/admin';
 import { requireUser, isAdminUid, generateApiKey, safeEqual } from '@/lib/server-auth';
 import { auditAgentSecurity } from '@/ai/flows/audit-agent-security';
@@ -49,18 +50,6 @@ function isBootstrapAdmin(decoded: { email?: string; email_verified?: boolean })
   return !!decoded.email && decoded.email_verified === true && list.includes(decoded.email.toLowerCase());
 }
 
-async function grantAdmin(uid: string) {
-  const { db, auth } = initializeAdmin();
-  const user = await auth.getUser(uid);
-  if (user.customClaims?.admin !== true) {
-    await auth.setCustomUserClaims(uid, { ...(user.customClaims || {}), admin: true });
-  }
-  await Promise.all([
-    db.collection('users').doc(uid).set({ isAdmin: true }, { merge: true }),
-    db.collection('roles_admin').doc(uid).set({ role: 'admin', granted_by: 'ADMIN_EMAILS', granted_at: FieldValue.serverTimestamp() }, { merge: true }),
-  ]);
-}
-
 /**
  * Called after any sign-in. Sign-up is open: a first sign-in creates the
  * gardener profile. Verified emails listed in the server-only ADMIN_EMAILS
@@ -86,8 +75,8 @@ export async function getProfileStatus(idToken: string) {
         invite_code_used: 'ADMIN_EMAILS',
       });
     }
-    await grantAdmin(decoded.uid);
-    return { hasProfile: true, isAdmin: true };
+    const isAdmin = await changeAdminRole(decoded.uid, true, null);
+    return { hasProfile: true, isAdmin };
   }
 
   if (!profile.exists) {

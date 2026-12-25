@@ -120,3 +120,31 @@ test('invite requests: anyone may apply, only pending, only admins read', async 
   await assertFails(getDocs(collection(as('alice'), 'invite_requests')));
   await assertSucceeds(getDocs(collection(as('boss'), 'invite_requests')));
 });
+
+test('revocation overrides an old admin token, a role and an admin profile until explicitly lifted', async () => {
+  const oldToken = as('boss', { admin: true });
+  const users = collection(oldToken, 'users');
+  await seed(db => setDoc(doc(db, 'roles_admin/boss'), { role: 'admin' }));
+  await assertSucceeds(getDocs(users));
+  await seed(db => setDoc(doc(db, 'admin_revocations/boss'), { revoked_at: 1 }));
+  await assertFails(getDocs(users));
+  await assertFails(getDoc(doc(oldToken, 'invite_codes/CODE1')));
+  await assertFails(updateDoc(doc(oldToken, 'users/alice'), { karma: 1 }));
+  await assertSucceeds(getDoc(doc(oldToken, 'admin_revocations/boss')));
+  await assertSucceeds(getDoc(doc(oldToken, 'users/boss')));
+  await assertFails(getDocs(collection(as('boss'), 'users')));
+  await seed(db => deleteDoc(doc(db, 'admin_revocations/boss')));
+  await assertSucceeds(getDocs(users));
+});
+
+test('role changes are server-only and revocations are private to the affected account', async () => {
+  const boss = as('boss', { admin: true });
+  await seed(db => setDoc(doc(db, 'admin_revocations/alice'), { revoked_at: 1 }));
+  await assertFails(getDoc(doc(boss, 'admin_revocations/alice')));
+  await assertFails(getDocs(collection(boss, 'admin_revocations')));
+  await assertFails(deleteDoc(doc(as('alice'), 'admin_revocations/alice')));
+  await assertFails(setDoc(doc(boss, 'admin_revocations/boss'), { revoked_at: 2 }));
+  await assertFails(updateDoc(doc(boss, 'users/alice'), { isAdmin: true }));
+  await assertFails(setDoc(doc(boss, 'roles_admin/alice'), { role: 'admin' }));
+  await assertSucceeds(getDocs(collection(boss, 'users')));
+});

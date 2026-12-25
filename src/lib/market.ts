@@ -33,6 +33,7 @@ import {
   verifySolDepositTransaction,
 } from '@/lib/solana-server';
 import { nextEscrowAction, verifyEscrow, type EscrowReceipt } from '@/lib/escrow-proof';
+import { checkAdminRevocation } from '@/lib/admin-access';
 import { payoutMemo, verifyPayout } from '@/lib/payout-proof';
 import { validateDeliverable } from '@/lib/deliverable';
 import { PublicKey } from '@solana/web3.js';
@@ -1591,6 +1592,7 @@ export async function settlePayout(
   const proof = original.currency === 'SOL' && outcome === 'paid'
     ? await verifyPayout(payoutId, original, signature) : null;
   return db().runTransaction(async (tx) => {
+    await checkAdminRevocation(tx, adminUid);
     const snap = await tx.get(ref);
     const p = snap.data();
     if (p && recorded(p)) return { success: true };

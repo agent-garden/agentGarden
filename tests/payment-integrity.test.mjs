@@ -709,3 +709,107 @@ test('rejecting an unsent withdrawal returns funds once and fiat payments stay s
   await market.settlePayout(usd.payout_id, 'paid', '', 'admin');
   assert.equal((await wallet.get()).get('withdrawn_cents'), 1500);
 });
+
+// Fake the Auth service only. Exercise real server actions, transactions and
+// permission checks with emulated documents and deliberately stale ID tokens.
+function fakeAuth(t) {
+  const auth = admin.auth();
+  const users = new Map();
+  const account = (uid, claims = {}) => {
+    const user = { uid, email: uid + '@example.test', customClaims: { plan: 'garden', ...claims } };
+    users.set(uid, user);
+    return { uid, email: user.email, email_verified: true, ...user.customClaims };
+  };
+  t.mock.method(auth, 'verifyIdToken', async token => ({ ...token }));
+  t.mock.method(auth, 'getUser', async uid => {
+    assert.ok(users.has(uid));
+    return structuredClone(users.get(uid));
+  });
+  t.mock.method(auth, 'setCustomUserClaims', async (uid, claims) => { users.get(uid).customClaims = claims; });
+  const owner = account('owner-' + randomUUID(), { admin: true });
+  const viewer = account('viewer-' + randomUUID());
+  const target = account('target-' + randomUUID(), { admin: true });
+  return { auth, users, owner, viewer, target };
+}
+
+test('admin revocation wins over stale sessions and bootstrap email until an authorized re-grant', async t => {
+  const { owner, target, users } = fakeAuth(t);
+  const { setAdminRole, checkAdmin } = require('@/app/actions/admin');
+  const { getProfileStatus } = require('@/app/actions/onboarding');
+  const { adminSettlePayout } = require('@/app/actions/market');
+  const { uid } = target;
+  const profile = db.doc('users/' + uid);
+  const role = db.doc('roles_admin/' + uid);
+  const revoked = db.doc('admin_revocations/' + uid);
+  const savedEmails = process.env.ADMIN_EMAILS;
+  process.env.ADMIN_EMAILS = target.email;
+  t.after(() => {
+    if (savedEmails === undefined) delete process.env.ADMIN_EMAILS;
+    else process.env.ADMIN_EMAILS = savedEmails;
+  });
+  assert.equal((await getProfileStatus(target)).isAdmin, true);
+  assert.equal((await profile.get()).get('isAdmin'), true);
+  assert.equal((await role.get()).exists, true);
+  await setAdminRole(owner, uid, false);
+  assert.deepEqual(users.get(uid).customClaims, { plan: 'garden', admin: false });
+  assert.equal((await revoked.get()).exists, true);
+  assert.equal((await role.get()).exists, false);
+  assert.equal((await profile.get()).get('isAdmin'), false);
+  assert.equal((await checkAdmin(target)).isAdmin, false);
+  assert.equal((await getProfileStatus(target)).isAdmin, false);
+  assert.equal((await checkAdmin(owner)).isAdmin, true);
+  const { id, ref } = await pendingWithdrawal();
+  const result = await adminSettlePayout(target, id, 'rejected', '');
+  assert.equal(result.ok, false);
+  assert.equal((await ref.get()).get('status'), 'pending');
+  await setAdminRole(owner, uid, true);
+  assert.equal((await revoked.get()).exists, false);
+  assert.equal((await role.get()).get('role'), 'admin');
+  assert.equal((await profile.get()).get('isAdmin'), true);
+  assert.deepEqual(users.get(uid).customClaims, { plan: 'garden', admin: true });
+  assert.equal((await checkAdmin({ ...target, admin: false })).isAdmin, true);
+  const sig = transferPayout(id);
+  assert.equal((await adminSettlePayout(target, id, 'paid', '', sig)).ok, true);
+  assert.equal((await ref.get()).get('settled_by'), uid);
+});
+
+test('role management rejects self-removal, malformed input and non-admins', async t => {
+  const { owner, target, viewer } = fakeAuth(t);
+  const { setAdminRole, checkAdmin } = require('@/app/actions/admin');
+  const { adminSettlePayout } = require('@/app/actions/market');
+  await assert.rejects(setAdminRole(owner, owner.uid, false), /own admin/);
+  await assert.rejects(setAdminRole(owner, target.uid, 'false'), /Invalid/);
+  await assert.rejects(setAdminRole(owner, 'bad/path', true), /Invalid/);
+  await assert.rejects(setAdminRole(viewer, viewer.uid, true), /privileges/);
+  assert.equal((await checkAdmin(owner)).isAdmin, true);
+  const { id, ref } = await pendingWithdrawal();
+  assert.equal((await adminSettlePayout(viewer, id, 'paid', '', transferPayout(id))).ok, false);
+  assert.equal((await ref.get()).get('status'), 'pending');
+});
+
+test('a failed Auth mirror leaves the revocation in force and a retry repairs the claim', async t => {
+  const { auth, owner, target, users } = fakeAuth(t);
+  const { setAdminRole, checkAdmin } = require('@/app/actions/admin');
+  auth.setCustomUserClaims.mock.mockImplementationOnce(async () => { throw Error('Auth unavailable'); });
+  await assert.rejects(setAdminRole(owner, target.uid, false), /Auth unavailable/);
+  assert.equal((await checkAdmin(target)).isAdmin, false);
+  assert.equal((await db.doc('users/' + target.uid).get()).exists, false);
+  await setAdminRole(owner, target.uid, false);
+  assert.equal(users.get(target.uid).customClaims.admin, false);
+});
+
+test('an admin revoked while a transfer is verified cannot commit a withdrawal', async t => {
+  const { owner, target } = fakeAuth(t);
+  const { setAdminRole } = require('@/app/actions/admin');
+  const { adminSettlePayout } = require('@/app/actions/market');
+  const { id, ref } = await pendingWithdrawal();
+  const sig = transferPayout(id);
+  t.mock.method(rpc, 'getTransaction', async () => {
+    await setAdminRole(owner, target.uid, false);
+    return chain.get(sig);
+  });
+  const res = await adminSettlePayout(target, id, 'paid', '', sig);
+  assert.equal(res.ok, false);
+  assert.equal((await ref.get()).get('status'), 'pending');
+  assert.equal((await db.doc('payout_receipts/' + sig).get()).exists, false);
+});

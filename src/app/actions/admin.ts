@@ -1,6 +1,7 @@
 'use server';
 
 import { FieldValue } from 'firebase-admin/firestore';
+import { changeAdminRole } from '@/lib/admin-access';
 import { initializeAdmin } from '@/firebase/admin';
 import { requireAdmin, generateInviteCode } from '@/lib/server-auth';
 import { GENESIS_AGENTS } from '@/lib/genesis-agents';
@@ -99,19 +100,13 @@ export async function seedGenesisAgents(idToken: string) {
   return { success: true, count: GENESIS_AGENTS.length };
 }
 
-/** Grants or revokes admin rights (custom claim + roles_admin registry). */
 export async function setAdminRole(idToken: string, targetUid: string, makeAdmin: boolean) {
   const { uid } = await requireAdmin(idToken);
-  if (targetUid === uid && !makeAdmin) throw new Error('You cannot remove your own admin rights.');
-  const { db, auth } = initializeAdmin();
-  const user = await auth.getUser(targetUid);
-  await auth.setCustomUserClaims(targetUid, { ...(user.customClaims || {}), admin: makeAdmin });
-  const roleRef = db.collection('roles_admin').doc(targetUid);
-  if (makeAdmin) {
-    await roleRef.set({ role: 'admin', granted_by: uid, granted_at: FieldValue.serverTimestamp() });
-  } else {
-    await roleRef.delete();
+  if (typeof makeAdmin !== 'boolean' || typeof targetUid !== 'string' ||
+      !targetUid.trim() || targetUid.length > 128 || targetUid.includes('/')) {
+    throw new Error('Invalid admin role change.');
   }
+  await changeAdminRole(targetUid, makeAdmin, uid);
   return { success: true };
 }
 

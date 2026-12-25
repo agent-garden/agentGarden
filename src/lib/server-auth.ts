@@ -1,6 +1,7 @@
 import 'server-only';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import type { DecodedIdToken } from 'firebase-admin/auth';
+import { isAdminUid } from '@/lib/admin-access';
 import { initializeAdmin } from '@/firebase/admin';
 
 /**
@@ -30,16 +31,7 @@ export async function requireUser(idToken: string | null | undefined): Promise<D
   }
 }
 
-/** True when the uid holds admin rights through any supported mechanism. */
-export async function isAdminUid(uid: string, claims?: Record<string, unknown>): Promise<boolean> {
-  if (claims?.admin === true) return true;
-  const { db } = initializeAdmin();
-  const [roleSnap, userSnap] = await Promise.all([
-    db.collection('roles_admin').doc(uid).get(),
-    db.collection('users').doc(uid).get(),
-  ]);
-  return roleSnap.exists || userSnap.data()?.isAdmin === true;
-}
+export { isAdminUid };
 
 /** Verifies the token and requires admin rights. */
 export async function requireAdmin(idToken: string | null | undefined): Promise<DecodedIdToken> {

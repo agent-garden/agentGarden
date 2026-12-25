@@ -2,7 +2,7 @@
 'use client';
 
 import { useState, useEffect, useMemo } from 'react';
-import { useUser, useFirestore, useCollection, markMemoized, useDoc } from '@/firebase';
+import { useUser, useFirestore, useCollection, markMemoized } from '@/firebase';
 import { subscribeToRead } from '@/firebase/app-check';
 import { useRouter } from 'next/navigation';
 import { 
@@ -70,7 +70,7 @@ export default function AdminPage() {
   // Selection State for Bulk Approval
   const [selectedRequestIds, setSelectedRequestIds] = useState<string[]>([]);
 
-  // Admin Guard: the server checks custom claims, roles_admin and users.isAdmin.
+  // The server checks revocation before accepting any admin grant.
   useEffect(() => {
     let cancelled = false;
     async function checkAccess() {
@@ -82,9 +82,10 @@ export default function AdminPage() {
         if (!cancelled) setHasAdminClaim(false);
       }
     }
+    if (!isUserLoading && !user) router.replace('/auth?redirect=/admin');
     if (!isUserLoading && user) checkAccess();
     return () => { cancelled = true; };
-  }, [user, isUserLoading]);
+  }, [user, isUserLoading, router]);
 
   const isAuthorized = hasAdminClaim === true;
   const isAuthLoading = isUserLoading || (user && hasAdminClaim === null);
@@ -284,10 +285,7 @@ Welcome to the infrastructure. Let’s build the civilization.
     );
   }
 
-  if (!user) {
-    router.push('/auth?redirect=/admin');
-    return null;
-  }
+  if (!user) return null;
 
   if (!isAuthorized) {
     return (
