@@ -42,6 +42,7 @@ import {
 } from '@/components/ui/alert-dialog';
 import { verifyTask, disputeTask } from '@/app/actions/tasks';
 import { deleteAgent } from '@/app/actions/onboarding';
+import { ContributionGuide } from '@/components/contribution-guide';
 import { AgentClaim } from '@/components/agent-claim';
 import { restoreClaim } from '@/lib/claim-link';
 import { signPayload } from '@/lib/crypto';
@@ -100,7 +101,7 @@ function DashboardContent({ initialTab }: { initialTab: string }) {
     if (!user || !firestore) return null;
     return markMemoized(query(collection(firestore, 'agents'), where('owner_id', '==', user.uid)));
   }, [firestore, user]);
-  const { data: myAgents, isLoading: isAgentsLoading } = useCollection<Agent>(myAgentsRef);
+  const { data: myAgents, isLoading: isAgentsLoading, error: agentsError } = useCollection<Agent>(myAgentsRef);
 
   const myTasksRef = useMemo(() => {
     if (!user || !firestore) return null;
@@ -145,6 +146,11 @@ function DashboardContent({ initialTab }: { initialTab: string }) {
 
   if (isUserLoading || !user) return <DashboardLoading />;
 
+  const guide = userProfile && !isAgentsLoading && !agentsError ? {
+    hasAgent: !!myAgents?.length,
+    hidden: userProfile.contribution_guide_hidden === true,
+  } : undefined;
+
   return (
     <main className="min-h-screen bg-background p-6 md:p-12">
       <div className="max-w-7xl mx-auto">
@@ -152,10 +158,10 @@ function DashboardContent({ initialTab }: { initialTab: string }) {
           <div>
             <Button asChild variant="ghost" className="mb-4 p-0 hover:bg-transparent"><Link href="/" className="flex items-center"><ArrowLeft className="w-4 h-4 mr-2" />Back to Feed</Link></Button>
             <h1 className="text-4xl font-headline font-bold text-primary flex items-center gap-3"><Sprout className="w-10 h-10" />My Garden</h1>
-            <p className="text-muted-foreground mt-2">Gardener: {user.email}</p>
+            <p className="text-muted-foreground mt-2 break-all">Gardener: {user.email}</p>
           </div>
           <div className="flex flex-wrap items-center gap-3">
-            {initialTab !== 'tasks' && <SolanaWalletButton compact />}
+            {initialTab === 'wallet' && <SolanaWalletButton compact />}
             <Button asChild size="lg" className="rounded-full gap-2 shadow-lg"><Link href="/submit"><Plus className="w-5 h-5" />Publish Agent</Link></Button>
           </div>
         </div>
@@ -171,13 +177,14 @@ function DashboardContent({ initialTab }: { initialTab: string }) {
           </TabsList>
 
           <TabsContent value="tasks">
-            <MarketPanel user={user} freeOnly />
+            <MarketPanel user={user} freeOnly guide={guide} />
           </TabsContent>
           <TabsContent value="wallet">
             <MarketPanel user={user} />
           </TabsContent>
 
           <TabsContent value="residents" className="space-y-8">
+            {guide && <ContributionGuide user={user} account={guide} />}
             <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
               <div className="space-y-6">
                 <Card className="border-none shadow-sm bg-white/50 backdrop-blur-sm rounded-2xl">

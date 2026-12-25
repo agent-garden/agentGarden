@@ -97,8 +97,8 @@ function AuthForm({ auth, urlCode, redirect }: { auth: Auth; urlCode: string; re
     const isCurrent = () => !cancelled && auth.currentUser === user;
     void checkSignedInProfile(user, isCurrent, getProfileStatus).then(result => {
       if (!isCurrent() || result === 'stale') return;
-      if (result === 'ready') {
-        router.replace(created === user && redirect === '/' ? '/dashboard' : redirect);
+      if (result === 'ready' || result === 'created') {
+        router.replace((created === user || result === 'created') && redirect === '/' ? '/dashboard' : redirect);
         return;
       }
       setProfileIssue({ user, reason: result });

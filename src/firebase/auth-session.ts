@@ -27,7 +27,7 @@ export function listenToAuth(app: FirebaseApp, publish: (session: AuthSession) =
 export async function checkSignedInProfile(
   user: User,
   isCurrent: () => boolean,
-  lookup: (token: string) => Promise<{ hasProfile: boolean; isAdmin?: boolean }>,
+  lookup: (token: string) => Promise<{ hasProfile: boolean; isAdmin?: boolean; created?: boolean }>,
 ) {
   try {
     const token = await user.getIdToken();
@@ -36,7 +36,8 @@ export async function checkSignedInProfile(
     if (!isCurrent()) return 'stale';
     if (!profile.hasProfile) return 'invite';
     if (profile.isAdmin) await user.getIdToken(true);
-    return isCurrent() ? 'ready' : 'stale';
+    if (!isCurrent()) return 'stale';
+    return profile.created ? 'created' : 'ready';
   } catch {
     return isCurrent() ? 'failed' : 'stale';
   }
