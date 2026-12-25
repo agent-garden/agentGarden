@@ -22,12 +22,14 @@ import { Input } from '@/components/ui/input';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { useAuth, useUser, VerificationNotice } from '@/firebase';
+import { authDestination } from '@/lib/claim-link';
+import { deliveryMessage, requestVerification } from '@/firebase/email-verification';
 import { checkSignedInProfile } from '@/firebase/auth-session';
 import { isAppCheckRejection, verificationFor } from '@/firebase/verification';
 import { initiateEmailSignIn, initiateEmailSignUp } from '@/firebase/non-blocking-login';
 import { useToast } from '@/hooks/use-toast';
 import { checkInviteCode, completeSignup, getProfileStatus } from '@/app/actions/onboarding';
-import { type Auth, type User, GoogleAuthProvider, sendEmailVerification, sendPasswordResetEmail, signInWithPopup, signOut } from 'firebase/auth';
+import { type Auth, type User, GoogleAuthProvider, sendPasswordResetEmail, signInWithPopup, signOut } from 'firebase/auth';
 import { RequestInviteDialog } from '@/components/request-invite-dialog';
 
 const authSchema = z.object({
@@ -49,7 +51,7 @@ function AuthPageContent() {
   const auth = useAuth();
   if (!auth) return <AuthLoading />;
   const code = searchParams.get('code') || '';
-  return <AuthForm key={code} auth={auth} urlCode={code} redirect={searchParams.get('redirect') || '/'} />;
+  return <AuthForm key={code} auth={auth} urlCode={code} redirect={authDestination(searchParams.get('redirect'))} />;
 }
 
 function AuthForm({ auth, urlCode, redirect }: { auth: Auth; urlCode: string; redirect: string }) {
@@ -71,6 +73,7 @@ function AuthForm({ auth, urlCode, redirect }: { auth: Auth; urlCode: string; re
   }
 
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [created, setCreated] = useState<User | null>(null);
   const [activeTab, setActiveTab] = useState(urlCode ? 'signup' : 'login');
   const [profileAttempt, setProfileAttempt] = useState(0);
   const [profileIssue, setProfileIssue] = useState<{ user: User; reason: 'failed' | 'invite' } | null>(null);
@@ -87,20 +90,22 @@ function AuthForm({ auth, urlCode, redirect }: { auth: Auth; urlCode: string; re
 
   // Retry the profile lookup using the signed-in session, never the popup.
   useEffect(() => {
-    if (!user || isUserLoading) return;
+    // Email signup owns profile creation (including the invite) and delivery.
+    // Wait for both before the shared observer handles navigation.
+    if (!user || isUserLoading || isSubmitting) return;
     let cancelled = false;
     const isCurrent = () => !cancelled && auth.currentUser === user;
     void checkSignedInProfile(user, isCurrent, getProfileStatus).then(result => {
       if (!isCurrent() || result === 'stale') return;
       if (result === 'ready') {
-        router.push(redirect);
+        router.replace(created === user && redirect === '/' ? '/dashboard' : redirect);
         return;
       }
       setProfileIssue({ user, reason: result });
       if (result === 'invite') setActiveTab('signup');
     });
     return () => { cancelled = true; };
-  }, [auth, user, isUserLoading, router, redirect, profileAttempt]);
+  }, [auth, user, isUserLoading, isSubmitting, created, router, redirect, profileAttempt]);
 
   async function leaveSession() {
     setIsSubmitting(true);
@@ -140,7 +145,6 @@ function AuthForm({ auth, urlCode, redirect }: { auth: Auth; urlCode: string; re
       await completeSignup(await user.getIdToken(), code, false);
       toast({ title: "Welcome to the Garden", description: "Your 30 monthly invites are ready." });
       setProfileIssue(null);
-      router.push(redirect);
     } catch (error: any) {
       toast({ variant: "destructive", title: "Could not finish joining", description: error.message });
     } finally {
@@ -191,21 +195,27 @@ function AuthForm({ auth, urlCode, redirect }: { auth: Auth; urlCode: string; re
     try {
       // Sign-up is open. An invite code is optional and only recorded if valid.
       const code = (values.inviteCode || '').trim();
-      const userCredential = await initiateEmailSignUp(auth, values.email, values.password);
-      await sendEmailVerification(userCredential.user).catch(() => {});
-      const idToken = await userCredential.user.getIdToken();
-      await completeSignup(idToken, code);
-
-      toast({ title: "Account Created!", description: "Check your email for a verification link. You'll need it to publish an agent." });
-      setProfileIssue(null);
-      router.push(redirect);
-    } catch (error: any) {
-      if (handleVerificationError(error)) return;
-      toast({ 
-        variant: "destructive", 
-        title: "Signup Failed", 
-        description: error.message || "Could not create account." 
+      const { user: account } = await initiateEmailSignUp(auth, values.email, values.password);
+      if (auth.currentUser !== account) return;
+      setCreated(account);
+      const destination = redirect === '/newsletter' || redirect === '/submit' ? redirect : '/dashboard';
+      const delivery = await requestVerification(account, destination);
+      if (auth.currentUser !== account) return;
+      const failed = delivery === 'failed' || delivery === 'limited';
+      toast({
+        variant: failed ? 'destructive' : 'default',
+        title: failed ? 'Account created. Verification email not confirmed.' : 'Account created',
+        description: deliveryMessage[delivery],
       });
+      await completeSignup(await account.getIdToken(), code);
+      setProfileIssue(null);
+    } catch (error) {
+      if (handleVerificationError(error)) return;
+      if (auth.currentUser) {
+        toast({ variant: 'destructive', title: 'Account created', description: 'We could not finish setting up your profile. Checking your account again.' });
+      } else {
+        toast({ variant: 'destructive', title: 'Signup failed', description: 'Check your email and password. If you already have an account, sign in.' });
+      }
     } finally {
       setIsSubmitting(false);
     }
