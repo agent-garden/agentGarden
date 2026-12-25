@@ -5,6 +5,7 @@ import { getApp } from 'firebase/app';
 import type { User } from 'firebase/auth';
 import { getFunctions, httpsCallable } from 'firebase/functions';
 import { startAppCheckMonitoring } from '@/firebase/app-check';
+import { useEmailVerification } from '@/components/verify-email';
 import './newsletter.css';
 
 type Campaign = {id: string; subject: string; text: string; audiences: string[]; status: string; version: number};
@@ -40,7 +41,9 @@ function errorMessage(error: unknown) {
 }
 
 export function NewsletterSubscription(props: Props) {
-  return <SubscriptionPanel key={`${props.user.uid}:${props.user.email}:${props.user.emailVerified}`} {...props} />;
+  const { verified, notice } = useEmailVerification(props.user, '/newsletter');
+  if (!verified) return notice;
+  return <SubscriptionPanel key={`${props.user.uid}:${props.user.email}`} {...props} />;
 }
 
 function SubscriptionPanel({user, region}: Props) {
@@ -50,13 +53,12 @@ function SubscriptionPanel({user, region}: Props) {
   const [error, setError] = useState('');
   useEffect(() => {
     let current = true;
-    if (!user.emailVerified) return;
     void call<Subscription>(region, 'newsletterSubscription', {action: 'status'}).then(
       data => { if (current) setSubscription(data); },
       reason => { if (current) setError(errorMessage(reason)); },
     );
     return () => { current = false; };
-  }, [user.uid, user.emailVerified, region]);
+  }, [user.uid, region]);
 
   async function save() {
     if (!subscription || busy) return;
@@ -73,7 +75,7 @@ function SubscriptionPanel({user, region}: Props) {
 
   return <section className="newsletter-panel" aria-label="Newsletter subscription">
     <h2>Newsletter subscription</h2>
-    {!user.emailVerified ? <p>Verify your account email to subscribe.</p> : subscription ? <>
+    {subscription ? <>
       <p>{subscription.subscribed ? 'Subscribed' : 'Not subscribed'} · {subscription.email}</p>
       <button type="button" disabled={busy || (!subscription.subscribed && !subscription.eligible)} onClick={() => void save()}>
         {subscription.subscribed ? 'Unsubscribe' : 'Subscribe'}

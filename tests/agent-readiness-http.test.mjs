@@ -152,3 +152,18 @@ test('public search and the A2A card lead to a working read-only service', async
   assert.equal((await (await post([{ text: 'Jobs' }], '0.3')).json()).error.code, -32009);
   assert.equal((await post([{ text: 'x'.repeat(9000) }])).status, 413);
 });
+
+test('legacy claim links redirect privately before rendering the dashboard', async t => {
+  if (!['127.0.0.1', 'localhost'].includes(new URL(base).hostname)) return t.skip('Loopback fixtures only');
+  for (const path of ['/dashboard?claim=AG-TEST-0000', '/claim/AG-TEST-0000', '/dashboard?claim=invalid']) {
+    const response = await get(path, { redirect: 'manual' });
+    assert.equal(response.status, 303);
+    assert.match(response.headers.get('cache-control'), /no-store/);
+    assert.equal(response.headers.get('referrer-policy'), 'no-referrer');
+    const url = new URL(response.headers.get('location'));
+    assert.equal(url.origin, new URL(base).origin);
+    assert.equal(url.pathname, '/dashboard');
+    assert.equal(url.search, '');
+    assert.equal(url.hash, path.includes('invalid') ? '#claim=invalid' : '#claim=AG-TEST-0000');
+  }
+});

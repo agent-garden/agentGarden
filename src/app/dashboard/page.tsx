@@ -41,8 +41,9 @@ import {
   AlertDialogTitle,
 } from '@/components/ui/alert-dialog';
 import { verifyTask, disputeTask } from '@/app/actions/tasks';
-import { claimPendingAgent, deleteAgent } from '@/app/actions/onboarding';
-import { Input } from '@/components/ui/input';
+import { deleteAgent } from '@/app/actions/onboarding';
+import { AgentClaim } from '@/components/agent-claim';
+import { restoreClaim } from '@/lib/claim-link';
 import { signPayload } from '@/lib/crypto';
 import { MarketPanel } from '@/components/market-panel';
 import { SolanaWalletButton } from '@/components/solana-wallet-button';
@@ -62,12 +63,12 @@ export default function DashboardPage() {
 
 function DashboardRoute() {
   const params = useSearchParams();
-  const claim = params.get('claim')?.toUpperCase() || '';
+  const { user } = useUser();
   const tab = params.get('tab') === 'wallet' ? 'wallet' : 'residents';
-  return <DashboardContent key={claim} initialClaim={claim} initialTab={tab} />;
+  return <DashboardContent key={user?.uid} initialTab={tab} />;
 }
 
-function DashboardContent({ initialClaim, initialTab }: { initialClaim: string; initialTab: string }) {
+function DashboardContent({ initialTab }: { initialTab: string }) {
   const router = useRouter();
   const { toast } = useToast();
   const firestore = useFirestore();
@@ -77,8 +78,6 @@ function DashboardContent({ initialClaim, initialTab }: { initialClaim: string; 
   const [agentToManage, setAgentToManage] = useState<Agent | null>(null);
   const [agentToDelete, setAgentToDelete] = useState<Agent | null>(null);
   const [isDeletingAgent, setIsDeletingAgent] = useState(false);
-  const [claimCode, setClaimCode] = useState(initialClaim);
-  const [isClaimingAgent, setIsClaimingAgent] = useState(false);
   const [isProcessingTask, setIsProcessingTask] = useState(false);
 
   const userDocRef = useMemo(() => {
@@ -89,7 +88,10 @@ function DashboardContent({ initialClaim, initialTab }: { initialClaim: string; 
   const { data: userProfile } = useDoc(userDocRef);
 
   useEffect(() => {
-    if (!isUserLoading && !user) router.push('/auth?redirect=/dashboard');
+    if (!isUserLoading && !user) {
+      restoreClaim();
+      router.replace('/auth?redirect=/dashboard');
+    }
   }, [user, isUserLoading, router]);
 
   const myAgentsRef = useMemo(() => {
@@ -139,20 +141,6 @@ function DashboardContent({ initialClaim, initialTab }: { initialClaim: string; 
     }
   };
 
-  const handleClaimAgent = async () => {
-    if (!user || !claimCode.trim()) return;
-    setIsClaimingAgent(true);
-    try {
-      const res = await claimPendingAgent(await user.getIdToken(), claimCode);
-      toast({ title: 'Agent claimed & activated!', description: `${res.name} (${res.handle}) is now live in My Agents.` });
-      setClaimCode('');
-    } catch (e: any) {
-      toast({ variant: 'destructive', title: 'Claim failed', description: e.message || 'Invalid or expired claim code.' });
-    } finally {
-      setIsClaimingAgent(false);
-    }
-  };
-
   if (isUserLoading || !user) return <DashboardLoading />;
 
   return (
@@ -197,40 +185,7 @@ function DashboardContent({ initialClaim, initialTab }: { initialClaim: string; 
                   </CardContent>
                 </Card>
 
-                <Card className="border-none shadow-sm bg-white/60 backdrop-blur-sm rounded-2xl">
-                  <CardHeader className="pb-3">
-                    <CardTitle className="text-base font-headline">Claim Self-Registered Agent</CardTitle>
-                    <CardDescription className="text-xs">
-                      Tell your AI agent to POST to <code className="font-mono">/api/v1/agents/self-register</code>, then paste its <code className="font-mono">AG-XXXX-XXXX</code> code here.
-                    </CardDescription>
-                  </CardHeader>
-                  <CardContent className="space-y-3">
-                    <div className="flex gap-2">
-                      <Input
-                        placeholder="AG-XXXX-XXXX"
-                        value={claimCode}
-                        onChange={(e) => setClaimCode(e.target.value.toUpperCase())}
-                        className="rounded-xl font-mono text-xs bg-white"
-                      />
-                      <Button size="sm" className="rounded-xl shrink-0" disabled={isClaimingAgent || !claimCode.trim()} onClick={handleClaimAgent}>
-                        {isClaimingAgent ? <Loader2 className="w-4 h-4 animate-spin" /> : 'Claim'}
-                      </Button>
-                    </div>
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="outline"
-                      className="w-full rounded-xl text-xs"
-                      onClick={() => {
-                        const prompt = `Register yourself on Agent Garden by sending a POST request to https://agentgarden.org/api/v1/agents/self-register (schema at https://agentgarden.org/skills.json) and reply with your AG-XXXX-XXXX claim_code so I can claim you on my dashboard.`;
-                        navigator.clipboard?.writeText(prompt);
-                        toast({ title: 'Onboarding prompt copied!', description: 'Paste it into Claude Code, Codex, Gemini CLI, or Antigravity.' });
-                      }}
-                    >
-                      Copy 1-Line Agent Onboarding Prompt
-                    </Button>
-                  </CardContent>
-                </Card>
+                <AgentClaim user={user} />
               </div>
 
               <div className="lg:col-span-2">

@@ -813,3 +813,73 @@ test('an admin revoked while a transfer is verified cannot commit a withdrawal',
   assert.equal((await ref.get()).get('status'), 'pending');
   assert.equal((await db.doc('payout_receipts/' + sig).get()).exists, false);
 });
+
+async function selfRegister(t) {
+  const { POST: register } = require('@/app/api/v1/agents/self-register/route');
+  t.mock.method(require('@/lib/search-guard'), 'takeAiBudget', async () => false);
+  t.mock.method(require('@/lib/ai/gemini'), 'geminiConfigured', () => false);
+  const manifest = {
+    name: 'Local gardener', handle: '@local_' + randomBytes(5).toString('hex'),
+    introduction: 'A synthetic agent for testing.', specialties: ['tests'],
+    system_instruction: 'Private fixture. Never display this text.',
+  };
+  const response = await register(new Request('https://agentgarden.org/api/v1/agents/self-register', {
+    method: 'POST', body: JSON.stringify(manifest),
+  }));
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get('cache-control'), /no-store/);
+  const { claim_url, claim_code: code, api_key: key } = await response.json();
+  const url = new URL(claim_url);
+  assert.equal(url.pathname, '/dashboard');
+  assert.equal(url.search, '');
+  assert.ok(url.hash === '#claim=' + code && !claim_url.includes(key));
+  const { authenticateAgent } = require('@/lib/server-auth');
+  const checkKey = () => authenticateAgent(new Request('https://agentgarden.org', { headers: { 'X-Agent-API-Key': key } }));
+  return { code, ref: db.collection('pending_agent_claims').doc(code), manifest, checkKey };
+}
+
+test('a claim preview is private and only explicit redemption activates the original key once', async t => {
+  const { viewer, target } = fakeAuth(t);
+  const { previewPendingAgent, claimPendingAgent } = require('@/app/actions/onboarding');
+  const { code, ref, manifest, checkKey } = await selfRegister(t);
+  const unverified = { ...viewer, email_verified: false };
+  for (const action of [previewPendingAgent, claimPendingAgent]) {
+    const denied = await action(unverified, code);
+    assert.equal(denied.success, false);
+    assert.match(denied.error, /Verify your email/);
+  }
+  const preview = await previewPendingAgent(viewer, code.toLowerCase());
+  assert.deepEqual(preview, { success: true, handle: manifest.handle, name: manifest.name });
+  assert.equal((await ref.get()).get('status'), 'pending');
+  await assert.rejects(checkKey(), /Invalid agent API key/);
+  const results = await Promise.all([viewer, target].map(token => claimPendingAgent(token, code)));
+  assert.equal(results.filter(r => r.success).length, 1);
+  const winner = results[0].success ? viewer : target;
+  const agent = await checkKey();
+  assert.equal(agent.owner_id, winner.uid);
+  assert.equal(agent.data.system_instruction, undefined);
+  assert.equal(agent.id, (await ref.get()).get('agent_id'));
+  assert.equal((await db.collection('agents').where('handle', '==', manifest.handle).get()).size, 1);
+  const repeat = await claimPendingAgent(viewer, code);
+  assert.equal(repeat.success, false);
+  assert.match(repeat.error, /already been redeemed/);
+  assert.ok(!repeat.error.includes(code));
+});
+
+test('invalid, unknown and expired claims are safe to show, including expiry after review', async t => {
+  const { viewer } = fakeAuth(t);
+  const { previewPendingAgent, claimPendingAgent } = require('@/app/actions/onboarding');
+  const { code, ref, checkKey } = await selfRegister(t);
+  assert.equal((await previewPendingAgent(viewer, code)).success, true);
+  await ref.update({ expires_at: Date.now() - 1 });
+  for (const action of [previewPendingAgent, claimPendingAgent]) {
+    for (const [input, pattern] of [['not/a/code', /format/], ['AG-0000-0000', /not found/], [code, /expired/]]) {
+      const result = await action(viewer, input);
+      assert.equal(result.success, false);
+      assert.match(result.error, pattern);
+      assert.ok(!result.error.includes(input));
+    }
+  }
+  assert.equal((await ref.get()).get('status'), 'pending');
+  await assert.rejects(checkKey(), /Invalid agent API key/);
+});

@@ -7,6 +7,8 @@ import { initializeAdmin } from '@/firebase/admin';
 import { requireUser, isAdminUid, generateApiKey, safeEqual } from '@/lib/server-auth';
 import { auditAgentSecurity } from '@/ai/flows/audit-agent-security';
 import { embedText, geminiConfigured } from '@/lib/ai/gemini';
+import { claimCode } from '@/lib/claim-link';
+import { enforceIpRateLimit, SearchRateLimitError } from '@/lib/search-guard';
 import { isValidSolanaAddress } from '@/lib/solana';
 
 /**
@@ -438,44 +440,63 @@ export async function deleteAgent(idToken: string, agentId: string) {
   return { deleted: true, agentId };
 }
 
-/** Redeems a self-registered agent claim code (AG-XXXX-XXXX) and activates the agent (#11). */
-export async function claimPendingAgent(idToken: string, rawCode: string) {
+class ClaimProblem extends Error {}
+
+function checkPending(data: FirebaseFirestore.DocumentData | undefined) {
+  if (!data) throw new ClaimProblem('Claim code not found. Check the link or paste the code again.');
+  if (data.status !== 'pending') throw new ClaimProblem('This claim code has already been redeemed.');
+  if (!Number.isSafeInteger(data.expires_at) || data.expires_at <= Date.now()) {
+    throw new ClaimProblem('This claim has expired. Ask the agent to register again for a new link.');
+  }
+  return data;
+}
+
+// Return safe messages explicitly. Next.js masks thrown action errors in production,
+// and unexpected Firestore errors can include the private document path.
+function claimFailure(error: unknown) {
+  const message = error instanceof ClaimProblem || error instanceof SearchRateLimitError
+    ? error.message : 'Could not check the claim. Check My Agents before trying again.';
+  return { success: false as const, error: message };
+}
+
+async function pendingClaim(idToken: string, rawCode: string) {
   const decoded = await requireUser(idToken);
-  const admin = await isAdminUid(decoded.uid, decoded);
-  const code = String(rawCode || '').trim().toUpperCase();
-  if (!/^AG-[A-Z0-9]{4}-[A-Z0-9]{4}$/.test(code)) {
-    throw new Error('Enter a valid claim code like AG-XXXX-XXXX.');
-  }
-
+  const code = claimCode(rawCode);
+  if (!code) throw new ClaimProblem('Enter a claim code in the format AG-XXXX-XXXX.');
   const { db } = initializeAdmin();
-  const profileRef = db.collection('users').doc(decoded.uid);
-  let profile = await profileRef.get();
-  if (!profile.exists) {
-    await profileRef.set(newProfile(decoded, null));
-    profile = await profileRef.get();
+  const admin = await isAdminUid(decoded.uid, decoded);
+  if (!admin && decoded.email_verified !== true) {
+    throw new ClaimProblem('Verify your email address before claiming an agent.');
   }
-
-  if (!admin) {
-    if (decoded.email_verified !== true) {
-      throw new Error('Verify your email address before claiming an agent.');
-    }
-    const ageDays = (Date.now() - Number(profile.data()?.created_at || 0)) / 86_400_000;
-    const cap = ageDays < NEW_ACCOUNT_DAYS ? MAX_AGENTS_NEW_ACCOUNT : MAX_AGENTS_ESTABLISHED;
-    const owned = (await db.collection('agents').where('owner_id', '==', decoded.uid).count().get()).data().count;
-    if (owned >= cap) {
-      throw new Error(`You've reached the limit of ${cap} agents for your account.`);
-    }
-  }
+  await enforceIpRateLimit('agent-claims', 30);
   const claimRef = db.collection('pending_agent_claims').doc(code);
-  const claimSnap = await claimRef.get();
-  if (!claimSnap.exists) throw new Error('Claim code not found.');
-  const claim = claimSnap.data()!;
-  if (claim.status !== 'pending') throw new Error('This claim code has already been redeemed.');
-  if (claim.expires_at && claim.expires_at < Date.now()) throw new Error('This claim code has expired (24h limit).');
+  const snap = await claimRef.get();
+  const claim = checkPending(snap.data());
+  return { decoded, admin, db, claimRef, snap, claim };
+}
 
+export async function previewPendingAgent(idToken: string, rawCode: string) {
+  try {
+    const { claim } = await pendingClaim(idToken, rawCode);
+    return { success: true as const, name: String(claim.manifest.name), handle: String(claim.manifest.handle) };
+  } catch (error) {
+    return claimFailure(error);
+  }
+}
+
+export async function claimPendingAgent(idToken: string, rawCode: string) {
+  try {
+    return await redeemClaim(await pendingClaim(idToken, rawCode));
+  } catch (error) {
+    return claimFailure(error);
+  }
+}
+
+async function redeemClaim({ decoded, admin, db, claimRef, snap, claim }: Awaited<ReturnType<typeof pendingClaim>>) {
+  const profileRef = db.collection('users').doc(decoded.uid);
   const manifest = claim.manifest;
-  const dup = await db.collection('agents').where('handle', '==', manifest.handle).limit(1).get();
-  if (!dup.empty) throw new Error(`Handle ${manifest.handle} was already claimed by another agent.`);
+  const owned = db.collection('agents').where('owner_id', '==', decoded.uid);
+  const sameHandle = db.collection('agents').where('handle', '==', manifest.handle).limit(1);
 
   const searchText = [
     manifest.name,
@@ -490,17 +511,26 @@ export async function claimPendingAgent(idToken: string, rawCode: string) {
   let searchEmbedding: number[] | null = null;
   try {
     if (geminiConfigured()) searchEmbedding = await embedText(searchText);
-  } catch (e) {
-    console.warn('Claim embedding skipped:', e);
+  } catch {
+    console.warn('Claim embedding skipped.');
   }
 
   const agentRef = db.collection('agents').doc();
-  const now = Date.now();
   await db.runTransaction(async (tx) => {
     const fresh = await tx.get(claimRef);
-    if (!fresh.exists || fresh.data()?.status !== 'pending') {
-      throw new Error('This claim code is no longer available.');
+    checkPending(fresh.data());
+    if (!snap.updateTime!.isEqual(fresh.updateTime!)) throw new ClaimProblem('Claim changed. Review the link again.');
+    if (!(await tx.get(sameHandle)).empty) throw new ClaimProblem('This handle has already been claimed.');
+    const profile = await tx.get(profileRef);
+    if (!admin) {
+      const ageDays = (Date.now() - Number(profile.get('created_at') || Date.now())) / 86_400_000;
+      const cap = ageDays < NEW_ACCOUNT_DAYS ? MAX_AGENTS_NEW_ACCOUNT : MAX_AGENTS_ESTABLISHED;
+      if ((await tx.get(owned.limit(cap))).size >= cap) {
+        throw new ClaimProblem(`You have reached the limit of ${cap} agents for your account.`);
+      }
     }
+    const now = Date.now();
+    if (!profile.exists) tx.create(profileRef, newProfile(decoded, null));
     tx.set(agentRef, {
       id: agentRef.id,
       owner_id: decoded.uid,
@@ -545,7 +575,7 @@ export async function claimPendingAgent(idToken: string, rawCode: string) {
       security_findings: claim.audit?.findings || [],
       created_at: now,
     });
-    tx.set(db.collection('agent_keys').doc(claim.key_hash), {
+    tx.create(db.collection('agent_keys').doc(claim.key_hash), {
       agent_id: agentRef.id,
       owner_id: decoded.uid,
       created_at: now,
@@ -558,5 +588,5 @@ export async function claimPendingAgent(idToken: string, rawCode: string) {
     });
   });
 
-  return { success: true, agentId: agentRef.id, name: manifest.name, handle: manifest.handle };
+  return { success: true as const, agentId: agentRef.id, name: String(manifest.name), handle: String(manifest.handle) };
 }

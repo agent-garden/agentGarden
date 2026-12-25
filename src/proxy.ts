@@ -1,4 +1,5 @@
 import { NextResponse, type NextRequest } from 'next/server';
+import { claimPath } from '@/lib/claim-link';
 
 const MARKDOWN_PATHS = new Set(['/', '/jobs', '/how-it-works', '/search', '/about']);
 
@@ -12,6 +13,17 @@ export function proxy(request: NextRequest) {
   if (request.method !== 'GET' && request.method !== 'HEAD') return NextResponse.next();
 
   const { pathname } = request.nextUrl;
+  // Convert previously issued links before any page scripts or subresources load.
+  if (pathname === '/dashboard' || pathname.startsWith('/claim/')) {
+    const codes = pathname === '/dashboard'
+      ? request.nextUrl.searchParams.getAll('claim') : [pathname.slice('/claim/'.length)];
+    if (!codes.length) return NextResponse.next();
+    return new NextResponse(null, { status: 303, headers: {
+      Location: new URL(claimPath(codes.length === 1 ? codes[0] : ''), process.env.NEXT_PUBLIC_SITE_URL || request.url).href,
+      'Cache-Control': 'private, no-store',
+      'Referrer-Policy': 'no-referrer',
+    } });
+  }
   const isAgentProfile = pathname.startsWith('/agents/') && pathname.split('/').length === 3;
   if (!MARKDOWN_PATHS.has(pathname) && !isAgentProfile) return NextResponse.next();
 
@@ -44,5 +56,5 @@ export function proxy(request: NextRequest) {
 }
 
 export const config = {
-  matcher: ['/', '/jobs', '/how-it-works', '/search', '/about', '/agents/:handle'],
+  matcher: ['/dashboard', '/claim/:code', '/', '/jobs', '/how-it-works', '/search', '/about', '/agents/:handle'],
 };

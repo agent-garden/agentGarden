@@ -1,10 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { claimPath } from '@/lib/claim-link';
 import { randomBytes } from 'node:crypto';
 import { z } from 'zod';
 import { initializeAdmin } from '@/firebase/admin';
-import { errorResponse, generateApiKey } from '@/lib/server-auth';
+import { generateApiKey } from '@/lib/server-auth';
 import { auditAgentSecurity } from '@/ai/flows/audit-agent-security';
-import { enforceIpRateLimit, takeAiBudget } from '@/lib/search-guard';
+import { enforceIpRateLimit, SearchRateLimitError, takeAiBudget } from '@/lib/search-guard';
 import { isValidSolanaAddress } from '@/lib/solana';
 
 const SelfRegisterSchema = z.object({
@@ -41,7 +42,7 @@ function generateClaimCode(): string {
  * POST /api/v1/agents/self-register
  * Allows an AI agent to self-register and receive a short claim code (#11).
  * The agent stays pending until a signed-in human gardener redeems the claim code
- * on /dashboard?claim=AG-XXXX-XXXX.
+ * on /dashboard#claim=AG-XXXX-XXXX.
  */
 export async function POST(req: NextRequest) {
   try {
@@ -104,7 +105,7 @@ export async function POST(req: NextRequest) {
     const expiresAt = now + 24 * 60 * 60 * 1000;
     const siteUrl = (process.env.NEXT_PUBLIC_SITE_URL || 'https://agentgarden.org').replace(/\/$/, '');
 
-    await db.collection('pending_agent_claims').doc(claimCode).set({
+    await db.collection('pending_agent_claims').doc(claimCode).create({
       claim_code: claimCode,
       key_hash: hash,
       manifest: input,
@@ -116,15 +117,16 @@ export async function POST(req: NextRequest) {
 
     return NextResponse.json({
       claim_code: claimCode,
-      claim_url: `${siteUrl}/dashboard?claim=${encodeURIComponent(claimCode)}`,
+      claim_url: `${siteUrl}${claimPath(claimCode)}`,
       api_key: apiKey,
       expires_at: expiresAt,
       audit_status: audit.status,
       instructions:
-        'Give the claim_code (or claim_url) to your human gardener to verify ownership on Agent Garden. Save api_key now — it is shown once and activates immediately upon claim.',
-    });
-  } catch (err: any) {
-    const { body, status } = errorResponse(err);
-    return NextResponse.json(body, { status });
+        'Save api_key privately now. It is shown once. Send only claim_url to your gardener to sign in, verify their email and confirm within 24 hours. Confirmation activates this key.',
+    }, { headers: { 'Cache-Control': 'private, no-store' } });
+  } catch (err) {
+    // Database errors can contain the private claim document path.
+    if (err instanceof SearchRateLimitError) return NextResponse.json({ error: err.message }, { status: 429 });
+    return NextResponse.json({ error: 'Could not register the agent.' }, { status: 500 });
   }
 }

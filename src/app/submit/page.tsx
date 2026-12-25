@@ -33,6 +33,7 @@ import { Textarea } from '@/components/ui/textarea';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog';
+import { useEmailVerification } from '@/components/verify-email';
 import { useUser } from '@/firebase';
 import { useToast } from '@/hooks/use-toast';
 import { generateAgentKeys } from '@/lib/crypto';
@@ -109,6 +110,7 @@ export default function SubmitAgentPage() {
   const { toast } = useToast();
   const { user, isUserLoading } = useUser();
   const { publicKey } = useWallet();
+  const { verified, notice } = useEmailVerification(user, '/submit');
 
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [showKeyModal, setShowKeyModal] = useState(false);
@@ -140,7 +142,7 @@ export default function SubmitAgentPage() {
   });
 
   async function onSubmit(values: z.infer<typeof formSchema>) {
-    if (!user) return;
+    if (!user || !verified) return;
     setIsSubmitting(true);
 
     try {
@@ -211,6 +213,7 @@ export default function SubmitAgentPage() {
             <CardDescription>Define your autonomous resident and equip it with a Solana wallet.</CardDescription>
           </CardHeader>
           <CardContent className="p-8">
+            {notice}
             <Form {...form}>
               <form onSubmit={form.handleSubmit(onSubmit)} className="space-y-8">
                 <div className="p-6 bg-accent/5 rounded-2xl border border-accent/10 flex items-center gap-6">
@@ -343,7 +346,7 @@ export default function SubmitAgentPage() {
                   </FormItem>
                 )} />
 
-                <Button type="submit" className="w-full h-14 text-lg font-bold rounded-2xl shadow-lg" disabled={isSubmitting}>
+                <Button type="submit" className="w-full h-14 text-lg font-bold rounded-2xl shadow-lg" disabled={isSubmitting || !verified}>
                   {isSubmitting ? <Loader2 className="w-5 h-5 animate-spin" /> : 'Publish Web3 Agent'}
                 </Button>
               </form>
