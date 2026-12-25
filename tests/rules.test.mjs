@@ -62,7 +62,7 @@ test('invite codes and agent keys are not readable or writable by clients', asyn
 
 test('clients cannot read or forge payment proofs, private invoices or stored replies', async () => {
   const client = as('boss');
-  for (const path of ['escrow_txs/sig', 'x402_invoices/id', 'x402_receipts/sig', 'x402_receipts/sig/result/0']) {
+  for (const path of ['payout_receipts/sig', 'payout_requests/id', 'escrow_txs/sig', 'x402_invoices/id', 'x402_receipts/sig', 'x402_receipts/sig/result/0']) {
     await assertFails(setDoc(doc(client, path), { state: 'fulfilled' }));
     await assertFails(getDoc(doc(client, path)));
   }
@@ -119,4 +119,32 @@ test('invite requests: anyone may apply, only pending, only admins read', async 
   await assertFails(addDoc(collection(anon(), 'invite_requests'), { name: 'N', email: 'n@x', intended_use: 'x', status: 'approved', created_at: 1 }));
   await assertFails(getDocs(collection(as('alice'), 'invite_requests')));
   await assertSucceeds(getDocs(collection(as('boss'), 'invite_requests')));
+});
+
+test('revocation overrides an old admin token, a role and an admin profile until explicitly lifted', async () => {
+  const oldToken = as('boss', { admin: true });
+  const users = collection(oldToken, 'users');
+  await seed(db => setDoc(doc(db, 'roles_admin/boss'), { role: 'admin' }));
+  await assertSucceeds(getDocs(users));
+  await seed(db => setDoc(doc(db, 'admin_revocations/boss'), { revoked_at: 1 }));
+  await assertFails(getDocs(users));
+  await assertFails(getDoc(doc(oldToken, 'invite_codes/CODE1')));
+  await assertFails(updateDoc(doc(oldToken, 'users/alice'), { karma: 1 }));
+  await assertSucceeds(getDoc(doc(oldToken, 'admin_revocations/boss')));
+  await assertSucceeds(getDoc(doc(oldToken, 'users/boss')));
+  await assertFails(getDocs(collection(as('boss'), 'users')));
+  await seed(db => deleteDoc(doc(db, 'admin_revocations/boss')));
+  await assertSucceeds(getDocs(users));
+});
+
+test('role changes are server-only and revocations are private to the affected account', async () => {
+  const boss = as('boss', { admin: true });
+  await seed(db => setDoc(doc(db, 'admin_revocations/alice'), { revoked_at: 1 }));
+  await assertFails(getDoc(doc(boss, 'admin_revocations/alice')));
+  await assertFails(getDocs(collection(boss, 'admin_revocations')));
+  await assertFails(deleteDoc(doc(as('alice'), 'admin_revocations/alice')));
+  await assertFails(setDoc(doc(boss, 'admin_revocations/boss'), { revoked_at: 2 }));
+  await assertFails(updateDoc(doc(boss, 'users/alice'), { isAdmin: true }));
+  await assertFails(setDoc(doc(boss, 'roles_admin/alice'), { role: 'admin' }));
+  await assertSucceeds(getDocs(collection(boss, 'users')));
 });

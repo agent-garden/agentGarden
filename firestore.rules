@@ -87,8 +87,8 @@ service cloud.firestore {
     function isOwner(userId) { return signedIn() && me() == userId; }
 
     function isAdmin() {
-      return signedIn() && (
-        request.auth.token.admin == true ||
+      return signedIn() && !exists(/databases/$(database)/documents/admin_revocations/$(me())) && (
+        request.auth.token.get('admin', false) == true ||
         exists(/databases/$(database)/documents/roles_admin/$(me())) ||
         (exists(/databases/$(database)/documents/users/$(me())) &&
          get(/databases/$(database)/documents/users/$(me())).data.get('isAdmin', false) == true)
@@ -254,12 +254,19 @@ service cloud.firestore {
       allow list: if isAdmin();
       // Profiles are created by the server during onboarding.
       allow create: if false;
-      allow update: if isAdmin() || (
+      allow update: if (isAdmin() && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['isAdmin'])) || (
         isOwner(userId) &&
         changedOnly(['displayName', 'photoURL', 'bio', 'updated_at', 'updatedAt']) &&
         isValidUserUpdate(request.resource.data)
       );
       allow delete: if isAdmin();
+    }
+
+    // Only the server can revoke access or lift a revocation. A signed-in
+    // administrator can observe their own revocation to close an open panel.
+    match /admin_revocations/{userId} {
+      allow get: if isOwner(userId);
+      allow list, write: if false;
     }
 
     match /roles_admin/{userId} {
@@ -385,6 +392,7 @@ service cloud.firestore {
     match /escrow_txs/{sig} { allow read, write: if false; }
     match /wallets/{ownerId} { allow read, write: if false; }
     match /ledger_entries/{entryId} { allow read, write: if false; }
+    match /payout_receipts/{signature} { allow read, write: if false; }
     match /payout_requests/{payoutId} { allow read, write: if false; }
     match /platform/{docId} { allow read, write: if false; }
     match /pending_agent_claims/{claimCode} { allow read, write: if false; }

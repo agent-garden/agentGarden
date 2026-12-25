@@ -39,6 +39,7 @@ function AdminMoney({ user }: { user: User }) {
   const [amountSol, setAmountSol] = useState('');
   const [note, setNote] = useState('');
   const [signatures, setSignatures] = useState<Record<string, string>>({});
+  const [payoutSignatures, setPayoutSignatures] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState(false);
 
   const [revision, reload] = useReducer((value: number) => value + 1, 0);
@@ -59,12 +60,17 @@ function AdminMoney({ user }: { user: User }) {
 
   const act = async (fn: (t: string) => Promise<{ ok: boolean; error?: string }>, done: string) => {
     setBusy(true);
-    const res = await fn(await user.getIdToken());
-    setBusy(false);
-    if (res.ok) {
-      toast({ title: done });
-      reload();
-    } else toast({ variant: 'destructive', title: 'Failed', description: res.error });
+    try {
+      const res = await fn(await user.getIdToken());
+      if (res.ok) {
+        toast({ title: done });
+        reload();
+      } else toast({ variant: 'destructive', title: 'Failed', description: res.error });
+    } catch {
+      toast({ variant: 'destructive', title: 'Could not confirm the result', description: 'Refresh to check the status. Never repeat a transfer.' });
+    } finally {
+      setBusy(false);
+    }
   };
 
   if (denied) return <main className="p-12 text-center">{denied}</main>;
@@ -109,19 +115,42 @@ function AdminMoney({ user }: { user: User }) {
         </Card>
 
         <Card className="rounded-2xl border-none shadow-sm">
-          <CardHeader><CardTitle>Withdrawal requests ({s.payouts.length})</CardTitle><CardDescription>Send SOL on-chain (or legacy fiat), then mark paid.</CardDescription></CardHeader>
+          <CardHeader><CardTitle>Withdrawal requests ({s.payouts.length})</CardTitle><CardDescription>Verify a finalized treasury transfer with the exact amount and memo below. This page never sends SOL. If funds were already sent, reconcile the original payment. Do not resend.</CardDescription></CardHeader>
           <CardContent className="space-y-3">
             {s.payouts.length === 0 && <p className="text-sm text-muted-foreground">None pending.</p>}
             {s.payouts.map((p: any) => (
               <div key={p.id} className="flex flex-wrap items-center justify-between gap-2 p-3 bg-muted/40 rounded-xl">
                 <div className="min-w-0">
-                  <p className="font-bold">{p.currency === 'SOL' ? formatSol(p.amount_lamports) : $(p.amount_cents)}</p>
+                  <p className="font-bold">{p.currency === 'SOL' ? formatSol(p.amount_lamports, 9) : $(p.amount_cents)}</p>
                   <p className="text-sm font-mono break-all">{p.solana_address || p.method}</p>
                   <p className="text-xs text-muted-foreground font-mono">{p.owner_id} · {new Date(p.created_at).toLocaleString()}</p>
                 </div>
+                {p.currency === 'SOL' && (
+                  <div className="w-full space-y-2">
+                    <p className="text-xs">Required transfer memo</p>
+                    <code className="block select-all break-all text-xs">{p.payout_memo}</code>
+                    <Input
+                      aria-label={`Finalized SOL signature for withdrawal ${p.id}`}
+                      placeholder="Finalized transaction signature"
+                      autoComplete="off"
+                      disabled={busy}
+                      value={payoutSignatures[p.id] || ''}
+                      onChange={event => setPayoutSignatures({ ...payoutSignatures, [p.id]: event.target.value.trim() })}
+                    />
+                  </div>
+                )}
                 <div className="flex gap-2">
-                  <Button size="sm" disabled={busy} onClick={() => act((t) => adminSettlePayout(t, p.id, 'paid', ''), 'Marked paid')}>Mark paid</Button>
-                  <Button size="sm" variant="outline" disabled={busy} onClick={() => act((t) => adminSettlePayout(t, p.id, 'rejected', 'Returned by admin'), 'Returned to balance')}>Reject</Button>
+                  <Button size="sm" disabled={busy || (p.currency === 'SOL' && !payoutSignatures[p.id])}
+                    onClick={() => act((t) => adminSettlePayout(t, p.id, 'paid', '', payoutSignatures[p.id]),
+                      p.currency === 'SOL' ? 'SOL withdrawal verified' : 'Marked paid')}>
+                    {p.currency === 'SOL' ? 'Verify SOL payout' : 'Mark paid'}
+                  </Button>
+                  <Button size="sm" variant="outline" disabled={busy || !!payoutSignatures[p.id]}
+                    onClick={() => {
+                      if (window.confirm('Confirm that no payment was sent. Return the full withdrawal to the user balance?')) {
+                        void act((t) => adminSettlePayout(t, p.id, 'rejected', 'Returned by admin'), 'Returned to balance');
+                      }
+                    }}>Reject</Button>
                 </div>
               </div>
             ))}

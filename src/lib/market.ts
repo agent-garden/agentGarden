@@ -33,6 +33,8 @@ import {
   verifySolDepositTransaction,
 } from '@/lib/solana-server';
 import { nextEscrowAction, verifyEscrow, type EscrowReceipt } from '@/lib/escrow-proof';
+import { checkAdminRevocation } from '@/lib/admin-access';
+import { payoutMemo, verifyPayout } from '@/lib/payout-proof';
 import { validateDeliverable } from '@/lib/deliverable';
 import { PublicKey } from '@solana/web3.js';
 
@@ -1536,7 +1538,7 @@ export async function grantCredit(ownerId: string, cents: number, note: string, 
 
 export async function requestSolPayout(uid: string, lamports: number, solanaAddress: string) {
   const addr = String(solanaAddress || '').trim();
-  if (!Number.isInteger(lamports) || lamports < MIN_PAYOUT_LAMPORTS) {
+  if (!Number.isSafeInteger(lamports) || lamports < MIN_PAYOUT_LAMPORTS) {
     throw new MarketError(`The minimum SOL withdrawal is ${formatSol(MIN_PAYOUT_LAMPORTS)}.`);
   }
   if (!isValidSolanaAddress(addr)) throw new MarketError('Enter a valid Solana wallet address.');
@@ -1547,7 +1549,7 @@ export async function requestSolPayout(uid: string, lamports: number, solanaAddr
     if (balance < lamports) throw new MarketError(`You have ${formatSol(balance)} available.`);
     tx.set(walletRef(uid), { owner_id: uid, balance_lamports: inc(-lamports), pending_payout_lamports: inc(lamports), updated_at: Date.now() }, { merge: true });
     ledger(tx, { owner_id: uid, type: 'sol_payout_requested', currency: 'SOL', amount_lamports: -lamports, ref: ref.id, note: `SOL withdrawal of ${formatSol(lamports)} to ${addr}` });
-    tx.set(ref, { id: ref.id, owner_id: uid, currency: 'SOL', amount_lamports: lamports, solana_address: addr, method: `SOL: ${addr}`, status: 'pending', created_at: Date.now() });
+    tx.set(ref, { id: ref.id, owner_id: uid, currency: 'SOL', solana_cluster: getSolanaCluster(), amount_lamports: lamports, solana_address: addr, method: `SOL: ${addr}`, status: 'pending', created_at: Date.now() });
   });
   return { success: true, payout_id: ref.id };
 }
@@ -1568,18 +1570,49 @@ export async function requestPayout(uid: string, cents: number, method: string) 
   return { success: true, payout_id: ref.id };
 }
 
-export async function settlePayout(payoutId: string, outcome: 'paid' | 'rejected', note: string, adminUid: string) {
+export async function settlePayout(
+  payoutId: string, outcome: 'paid' | 'rejected', note: string, adminUid: string, txSignature?: string
+) {
+  if (typeof payoutId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(payoutId) ||
+      (outcome !== 'paid' && outcome !== 'rejected')) {
+    throw new MarketError('Invalid withdrawal or decision.');
+  }
+  const signature = typeof txSignature === 'string' ? txSignature.trim() : '';
+  if (outcome === 'rejected' && signature) throw new MarketError('Check the existing transfer before rejecting.');
   const ref = db().collection('payout_requests').doc(payoutId);
+  const before = await ref.get();
+  if (!before.exists) throw new MarketError('Payout not found.', 404);
+  const original = before.data()!;
+  const recorded = (row: DocumentData) => outcome === 'paid' && row.status === 'paid' &&
+    row.currency === 'SOL' && !!signature && row.payout_tx === signature;
+  if (recorded(original)) return { success: true };
+  if (original.status !== 'pending') throw new MarketError('Payout is already settled.', 409);
+
+  // Keep network I/O outside Firestore retries. Commit only against the exact request verified.
+  const proof = original.currency === 'SOL' && outcome === 'paid'
+    ? await verifyPayout(payoutId, original, signature) : null;
   return db().runTransaction(async (tx) => {
+    await checkAdminRevocation(tx, adminUid);
     const snap = await tx.get(ref);
-    if (!snap.exists) throw new MarketError('Payout not found.', 404);
-    const p = snap.data()!;
-    if (p.status !== 'pending') throw new MarketError(`Payout is already ${p.status}.`, 409);
+    const p = snap.data();
+    if (p && recorded(p)) return { success: true };
+    if (!p || p.status !== 'pending' || !snap.updateTime!.isEqual(before.updateTime!)) {
+      throw new MarketError('Withdrawal changed. Refresh and check the recorded payment.', 409);
+    }
     const now = Date.now();
 
     if (p.currency === 'SOL') {
-      const lamports = Number(p.amount_lamports || 0);
+      const lamports = p.amount_lamports;
+      const wallet = await tx.get(walletRef(p.owner_id));
+      const pending = wallet.get('pending_payout_lamports');
+      if (!Number.isSafeInteger(lamports) || lamports <= 0 || !Number.isSafeInteger(pending) || pending < lamports) {
+        throw new MarketError('Pending withdrawal balance does not match.', 409);
+      }
       if (outcome === 'paid') {
+        if (!proof) throw new MarketError('Verified SOL receipt required.', 409);
+        const receipt = db().collection('payout_receipts').doc(proof.signature);
+        if ((await tx.get(receipt)).exists) throw new MarketError('Withdrawal receipt already used.', 409);
+        tx.create(receipt, { ...proof, verified_at: now, verified_by: adminUid });
         tx.set(walletRef(p.owner_id), { pending_payout_lamports: inc(-lamports), withdrawn_lamports: inc(lamports), updated_at: now }, { merge: true });
         tx.set(treasuryRef(), { payouts_lamports: inc(lamports), updated_at: now }, { merge: true });
         ledger(tx, { owner_id: p.owner_id, type: 'sol_payout_sent', currency: 'SOL', amount_lamports: 0, ref: payoutId, note: `Sent ${formatSol(lamports)} to ${p.solana_address}${note ? `: ${note.slice(0, 200)}` : ''}` });
@@ -1588,6 +1621,10 @@ export async function settlePayout(payoutId: string, outcome: 'paid' | 'rejected
         ledger(tx, { owner_id: p.owner_id, type: 'sol_payout_rejected', currency: 'SOL', amount_lamports: lamports, ref: payoutId, note: `SOL withdrawal returned${note ? `: ${note.slice(0, 200)}` : ''}` });
       }
     } else {
+      if ((p.currency != null && p.currency !== 'USD') || p.amount_lamports != null ||
+          !Number.isSafeInteger(p.amount_cents) || p.amount_cents <= 0 || signature) {
+        throw new MarketError('Invalid fiat withdrawal.', 409);
+      }
       if (outcome === 'paid') {
         tx.set(walletRef(p.owner_id), { pending_payout_cents: inc(-p.amount_cents), withdrawn_cents: inc(p.amount_cents), updated_at: now }, { merge: true });
         tx.set(treasuryRef(), { payouts_cents: inc(p.amount_cents), updated_at: now }, { merge: true });
@@ -1598,7 +1635,10 @@ export async function settlePayout(payoutId: string, outcome: 'paid' | 'rejected
       }
     }
 
-    tx.update(ref, { status: outcome, note: note.slice(0, 500) || null, settled_by: adminUid, settled_at: now });
+    tx.update(ref, {
+      status: outcome, note: note.slice(0, 500) || null, settled_by: adminUid, settled_at: now,
+      ...(proof && { payout_tx: proof.signature }),
+    });
     return { success: true };
   });
 }
@@ -1659,6 +1699,8 @@ export async function marketStats() {
     payouts_cents: Number(td.payouts_cents || 0),
     open_jobs: open.data().count,
     disputes: disputes.docs.map((d) => partyJob(d.data())),
-    payouts: payouts.docs.map((d) => d.data()),
+    payouts: payouts.docs.map(d => ({
+      ...d.data(), id: d.id, payout_memo: d.get('currency') === 'SOL' ? payoutMemo(d.id) : null,
+    })),
   };
 }
