@@ -39,11 +39,11 @@ function fixture() {
 
 test('sign-in accepts the garden routes and rejects external, nested and ambiguous returns', () => {
   const { authDestination } = fixture().links();
-  for (const route of ['/dashboard', '/submit', '/newsletter', '/dashboard?tab=wallet', '/jobs/a-b_1', '/admin/money']) {
+  for (const route of ['/dashboard', '/submit', '/newsletter', '/dashboard?tab=wallet', '/dashboard?tab=tasks', '/jobs?post=free', '/jobs/a-b_1', '/admin/money']) {
     assert.equal(authDestination(route), route);
   }
   for (const route of [null, 'javascript:alert(1)', '//example.org', '/\\example.org', 'https://example.org', '/auth',
-    '/%2fexample.org', '/dashboard?claim=private', '/jobs/../auth', '/dashboard#fragment', '/api/v1']) {
+    '/%2fexample.org', '/dashboard?claim=private', '/jobs/../auth', '/jobs?post=free&next=//example.org', '/jobs?post=paid', '/dashboard#fragment', '/api/v1']) {
     assert.equal(authDestination(route), '/');
   }
 });

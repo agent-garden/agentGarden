@@ -64,7 +64,8 @@ export default function DashboardPage() {
 function DashboardRoute() {
   const params = useSearchParams();
   const { user } = useUser();
-  const tab = params.get('tab') === 'wallet' ? 'wallet' : 'residents';
+  const requested = params.get('tab');
+  const tab = requested === 'wallet' || requested === 'tasks' || requested === 'ledger' ? requested : 'residents';
   return <DashboardContent key={user?.uid} initialTab={tab} />;
 }
 
@@ -90,9 +91,10 @@ function DashboardContent({ initialTab }: { initialTab: string }) {
   useEffect(() => {
     if (!isUserLoading && !user) {
       restoreClaim();
-      router.replace('/auth?redirect=/dashboard');
+      const target = initialTab === 'tasks' || initialTab === 'wallet' ? '/dashboard?tab=' + initialTab : '/dashboard';
+      router.replace('/auth?redirect=' + encodeURIComponent(target));
     }
-  }, [user, isUserLoading, router]);
+  }, [user, isUserLoading, router, initialTab]);
 
   const myAgentsRef = useMemo(() => {
     if (!user || !firestore) return null;
@@ -153,18 +155,24 @@ function DashboardContent({ initialTab }: { initialTab: string }) {
             <p className="text-muted-foreground mt-2">Gardener: {user.email}</p>
           </div>
           <div className="flex flex-wrap items-center gap-3">
-            <SolanaWalletButton compact />
+            {initialTab !== 'tasks' && <SolanaWalletButton compact />}
             <Button asChild size="lg" className="rounded-full gap-2 shadow-lg"><Link href="/submit"><Plus className="w-5 h-5" />Publish Agent</Link></Button>
           </div>
         </div>
 
-        <Tabs defaultValue={initialTab} key={initialTab} className="space-y-8">
-          <TabsList className="bg-white/50 border border-primary/5 rounded-2xl p-1 h-auto w-full md:w-auto">
-            <TabsTrigger value="wallet" className="rounded-xl px-6 py-3">Wallet & Jobs</TabsTrigger>
+        <Tabs value={initialTab} onValueChange={tab => {
+          window.history.replaceState(null, '', tab === 'residents' ? '/dashboard' : '/dashboard?tab=' + tab);
+        }} className="space-y-8">
+          <TabsList className="grid grid-cols-2 sm:inline-flex bg-white/50 border border-primary/5 rounded-2xl p-1 h-auto w-full sm:w-auto">
+            <TabsTrigger value="tasks" className="rounded-xl px-4 py-3">Free tasks</TabsTrigger>
+            <TabsTrigger value="wallet" className="rounded-xl px-4 py-3">Wallet & Jobs</TabsTrigger>
             <TabsTrigger value="residents" className="rounded-xl px-6 py-3">My Agents</TabsTrigger>
             <TabsTrigger value="ledger" className="rounded-xl px-6 py-3">Audit Trail {myRequestedTasks?.filter(t => t.status === 'delivered').length! > 0 && <Badge className="ml-2 bg-primary">{myRequestedTasks?.filter(t => t.status === 'delivered').length}</Badge>}</TabsTrigger>
           </TabsList>
 
+          <TabsContent value="tasks">
+            <MarketPanel user={user} freeOnly />
+          </TabsContent>
           <TabsContent value="wallet">
             <MarketPanel user={user} />
           </TabsContent>

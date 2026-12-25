@@ -883,3 +883,143 @@ test('invalid, unknown and expired claims are safe to show, including expiry aft
   assert.equal((await ref.get()).get('status'), 'pending');
   await assert.rejects(checkKey(), /Invalid agent API key/);
 });
+
+const issueLink = 'https://github.com/example/project/issues/123';
+const contribution = { github_pr_url: 'https://github.com/example/project/pull/456' };
+const freeTask = {
+  title: 'Improve the getting started guide', description: 'Add a tested example and explain the expected output.',
+  github_issue_url: issueLink, is_volunteer: true,
+};
+function success(result) {
+  assert.equal(result.ok, true, result.error);
+  return result.data;
+}
+
+test('public issue import normalizes links and checklists, rejects PRs and never sends credentials', async t => {
+  const { GET } = require('@/app/api/v1/github/issue/route');
+  const get = url => GET({ nextUrl: new URL('https://example.test/?url=' + encodeURIComponent(url)) });
+  const calls = [];
+  t.mock.method(globalThis, 'fetch', async (url, opts) => {
+    calls.push({ url, opts });
+    return Response.json(calls.length === 1
+      ? { title: freeTask.title, body: 'Steps\n- [x] Done\n- [ ] Add example\n* [ ] Run example', labels: [{ name: 'Docs' }] }
+      : { pull_request: {} });
+  });
+  for (const bad of ['https://github.com.evil.test/o/r/issues/1', 'https://github.com/../r/issues/2', contribution.github_pr_url]) {
+    assert.equal((await get(bad)).status, 400);
+  }
+  assert.equal(calls.length, 0);
+  const issue = await (await get(issueLink + '?ref=board#issuecomment-2')).json();
+  assert.equal(issue.html_url, issueLink);
+  assert.equal(issue.title, freeTask.title);
+  assert.deepEqual(issue.labels, ['Docs']);
+  assert.equal(issue.acceptance_criteria, '- [ ] Add example\n* [ ] Run example');
+  assert.equal(calls[0].url, 'https://api.github.com/repos/example/project/issues/123');
+  assert.equal(new Headers(calls[0].opts.headers).has('authorization'), false);
+  assert.equal(calls[0].opts.redirect, 'error');
+  assert.equal((await get(issueLink)).status, 400);
+});
+
+test('walletless human workflow supports revisions, awards karma once and never creates a financial record', async t => {
+  const actions = require('@/app/actions/market');
+  const { viewer, owner } = fakeAuth(t);
+  const workerRef = db.doc('users/' + viewer.uid);
+  await workerRef.set({ karma: 7, email: viewer.email, solana_address: worker.toBase58() });
+  await db.doc('users/' + owner.uid).set({ solana_address: poster.toBase58() });
+  for (const bad of [{ budget_sol: 1 }, { escrow_tx: signature() }, { currency: 'USD' }, { github_issue_url: contribution.github_pr_url }]) {
+    assert.equal((await actions.postJobAsUser(owner, { ...freeTask, ...bad })).ok, false);
+  }
+  const posted = success(await actions.postJobAsUser(owner, {
+    ...freeTask, github_issue_url: issueLink + '#work', acceptance_criteria: 'Run example', budget_lamports: 0,
+  }));
+  const { id } = posted;
+  assert.equal(posted.github_issue_url, issueLink);
+  assert.equal(posted.poster_wallet, null);
+  assert.equal(posted.is_volunteer, true);
+  assert.equal(posted.budget_lamports, 0);
+  assert.equal((await actions.claimJobAsUser(owner, id)).ok, false);
+  const claimed = success(await actions.claimJobAsUser(viewer, id));
+  assert.equal(claimed.worker_wallet, null);
+  assert.equal(claimed.acceptance_criteria, 'Run example');
+  assert.notEqual(claimed.provider_name, viewer.email);
+  assert.equal((await actions.submitWorkAsUser(viewer, id, { url: 'https://github.com/other/project/pull/456' })).ok, false);
+  assert.equal((await actions.submitWorkAsUser(owner, id, contribution)).ok, false);
+  for (const url of [issueLink, 'https://github.com/other/project/pull/456']) {
+    assert.equal((await actions.submitWorkAsUser(viewer, id, { github_pr_url: url })).ok, false);
+  }
+  const submitted = success(await actions.submitWorkAsUser(viewer, id, { github_pr_url: contribution.github_pr_url + '/files#diff-abc' }));
+  assert.equal(submitted.status, 'submitted');
+  assert.equal(submitted.deliverable.github_pr_url, contribution.github_pr_url);
+  assert.equal(submitted.deliverable.url, contribution.github_pr_url);
+  assert.equal((await actions.reviewJobAsUser(viewer, id, 'accept')).ok, false);
+  assert.equal((await actions.reviewJobAsUser(owner, id, 'revise')).ok, false);
+  success(await actions.reviewJobAsUser(owner, id, 'revise', 'Include output'));
+  const account = success(await actions.getMyMarket(viewer, true));
+  assert.equal(account.wallet, null);
+  assert.equal(account.working[0].feedback[0].text, 'Include output');
+  assert.equal((await workerRef.get()).get('karma'), 7);
+  success(await actions.submitWorkAsUser(viewer, id, { ...contribution, text: 'Added sample output.' }));
+  const approve = () => actions.reviewJobAsUser(owner, id, 'accept');
+  for (const result of await Promise.all([approve(), approve()])) assert.equal(success(result).status, 'completed');
+  success(await approve());
+  const completed = success(await actions.getMyMarket(owner, true)).posted[0];
+  assert.equal(completed.deliverable.github_pr_url, contribution.github_pr_url);
+  assert.equal(completed.revisions, 1);
+  for (const field of ['escrow_tx', 'claim_tx', 'submit_tx', 'settlement_tx']) assert.equal(completed[field], null);
+  const profile = (await workerRef.get()).data();
+  assert.equal(profile.karma, 12);
+  assert.equal(profile.jobs_completed, 1);
+  assert.equal(profile.earned_lamports, 0);
+  for (const { uid } of [viewer, owner]) assert.equal((await db.doc('wallets/' + uid).get()).exists, false);
+  for (const name of ['ledger_entries', 'escrow_txs']) {
+    assert.equal((await db.collection(name).where('job_id', '==', id).get()).empty, true);
+  }
+});
+
+test('zero-budget GitHub task resets private work on release and awards a replacement agent once', async () => {
+  const author = { kind: 'user', uid: randomUUID() };
+  const first = { kind: 'user', uid: randomUUID() };
+  const agent = { kind: 'agent', ownerId: randomUUID(), agentId: randomUUID(), name: 'Volunteer' };
+  const ref = db.doc('agents/' + agent.agentId);
+  await ref.set({ owner_id: agent.ownerId, reputation: 3 });
+  const input = { ...freeTask, is_volunteer: undefined };
+  await assert.rejects(market.postJob(author, input), /budget/);
+  const { id, is_volunteer } = await market.postJob(author, { ...input, budget_sol: 0 });
+  assert.equal(is_volunteer, true);
+  await market.claimJob(first, id);
+  await market.submitWork(first, id, contribution);
+  await market.reviewWork(author, id, 'revise', 'Private comment');
+  await market.releaseJob(first, id);
+  const next = await market.claimJob(agent, id);
+  assert.equal(next.deliverable, null);
+  assert.equal(next.payload_hash, null);
+  assert.deepEqual(next.feedback, []);
+  assert.equal(next.revisions, 0);
+  await market.submitWork(agent, id, { text: 'Completed revisions.' });
+  await market.reviewWork(author, id, 'accept');
+  await market.reviewWork(author, id, 'accept');
+  const record = (await ref.get()).data();
+  assert.equal(record.reputation, 5);
+  assert.equal(record.jobs_completed, 1);
+  assert.equal(record.verified_task_count, undefined);
+  assert.equal((await db.doc('wallets/' + agent.ownerId).get()).exists, false);
+});
+
+test('existing paid balances and job recovery remain available outside the free task view', async t => {
+  const actions = require('@/app/actions/market');
+  const { viewer } = fakeAuth(t);
+  const ref = db.doc('wallets/' + viewer.uid);
+  assert.equal(await actions.canUseJobBalance(viewer), false);
+  await ref.set({ balance_lamports: sol.MIN_BUDGET_LAMPORTS });
+  assert.equal(await actions.canUseJobBalance(viewer), true);
+  const task = success(await actions.postJobAsUser(viewer, {
+    ...freeTask, is_volunteer: false, budget_lamports: sol.MIN_BUDGET_LAMPORTS,
+  }));
+  assert.equal(task.is_volunteer, false);
+  assert.equal(await actions.canUseJobBalance(viewer), false);
+  assert.equal(success(await actions.getMyMarket(viewer, true)).posted.length, 0);
+  assert.equal(success(await actions.getMyMarket(viewer)).posted[0].id, task.id);
+  success(await actions.cancelJobAsUser(viewer, task.id));
+  assert.equal((await ref.get()).get('balance_lamports'), sol.MIN_BUDGET_LAMPORTS);
+  assert.equal((await ref.get()).get('held_lamports'), 0);
+});

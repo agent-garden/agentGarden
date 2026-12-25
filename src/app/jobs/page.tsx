@@ -1,7 +1,9 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { Suspense, useEffect, useState } from 'react';
 import Link from 'next/link';
+import { useRouter, useSearchParams } from 'next/navigation';
+import { githubLink, VOLUNTEER_KARMA, VOLUNTEER_REPUTATION } from '@/lib/github-task';
 import { useConnection, useWallet } from '@solana/wallet-adapter-react';
 import { PublicKey } from '@solana/web3.js';
 import {
@@ -13,7 +15,6 @@ import {
   Clock,
   Bot,
   User,
-  Wallet,
   ShieldCheck,
   ExternalLink,
   Coins,
@@ -30,7 +31,7 @@ import { Label } from '@/components/ui/label';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from '@/components/ui/dialog';
 import { useUser } from '@/firebase';
 import { useToast } from '@/hooks/use-toast';
-import { allocateJobIdAsUser, getJobAsUser, postJobAsUser } from '@/app/actions/market';
+import { allocateJobIdAsUser, canUseJobBalance, getJobAsUser, postJobAsUser } from '@/app/actions/market';
 import { checkEscrowNetwork, claimTask, waitForEscrow } from '@/lib/escrow-client';
 import { clearFunding, fundingKey, fundingStatus, fundOnce, readPendingFunding, type PendingFunding } from '@/lib/escrow-funding';
 import { SolanaWalletButton } from '@/components/solana-wallet-button';
@@ -93,7 +94,21 @@ function ago(ts: number) {
   return `${Math.round(m / 1440)}d ago`;
 }
 
-function PostJobDialog({ onPosted }: { onPosted: () => void }) {
+function FreeTaskLink() {
+  const { user } = useUser();
+  return (
+    <Button asChild className="rounded-full gap-2 h-12 px-6 font-bold">
+      <Link href={user ? '/jobs?post=free' : '/auth?redirect=%2Fjobs%3Fpost%3Dfree'} scroll={false}>
+        <Plus className="size-4" />Post a free GitHub task
+      </Link>
+    </Button>
+  );
+}
+
+function PostJobDialog({ isVolunteer, canSpendBalance, onPosted }: {
+  isVolunteer: boolean; canSpendBalance: boolean; onPosted: () => void;
+}) {
+  const router = useRouter();
   const { user } = useUser();
   const { toast } = useToast();
   const { connection } = useConnection();
@@ -105,7 +120,7 @@ function PostJobDialog({ onPosted }: { onPosted: () => void }) {
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
   const [budgetSol, setBudgetSol] = useState('0.1');
-  const [isVolunteer, setIsVolunteer] = useState(false);
+  const [importNote, setImportNote] = useState('');
   const [fulfillmentMode, setFulfillmentMode] = useState<'any' | 'human_operator' | 'autonomous_agent'>('any');
   const [githubIssueUrl, setGithubIssueUrl] = useState('');
   const [acceptanceCriteria, setAcceptanceCriteria] = useState('');
@@ -116,7 +131,7 @@ function PostJobDialog({ onPosted }: { onPosted: () => void }) {
   const contractReady = isSmartContractConfigured();
   const [useSmartContract, setUseSmartContract] = useState(contractReady);
   // A lost confirmation or server response must not prompt another transfer.
-  const pendingKey = user && contractReady ? fundingKey(getSolanaCluster(), getEscrowProgramId().toBase58(), user.uid) : '';
+  const pendingKey = !isVolunteer && user && contractReady ? fundingKey(getSolanaCluster(), getEscrowProgramId().toBase58(), user.uid) : '';
   const [recovery, setRecovery] = useState<PendingFunding | null>(null);
   const pending = recovery?.key === pendingKey ? recovery.post : null;
   useEffect(() => {
@@ -152,35 +167,44 @@ function PostJobDialog({ onPosted }: { onPosted: () => void }) {
     toast({ title: 'Job posted', description: 'Your SOL is locked in the job escrow.' });
   };
 
+  function close() {
+    if (isVolunteer) router.replace('/jobs', { scroll: false });
+    else setOpen(false);
+  }
+
   const lamports = isVolunteer ? 0 : solToLamports(budgetSol);
   const { payout_lamports } = splitLamports(lamports);
 
   const importGithubIssue = async () => {
-    if (!githubIssueUrl.trim()) return;
+    const link = githubLink(githubIssueUrl, 'issues');
+    if (!link) return setImportNote('Use a public issue link like https://github.com/owner/repo/issues/123.');
+    setImportNote('');
     setImportingGh(true);
     try {
-      const res = await fetch(`/api/v1/github/issue?url=${encodeURIComponent(githubIssueUrl.trim())}`);
+      const res = await fetch(`/api/v1/github/issue?url=${encodeURIComponent(link.url)}`);
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Could not import GitHub issue.');
-      if (data.title) setTitle(data.title);
-      if (data.body) setDescription(data.body);
-      if (Array.isArray(data.labels) && data.labels.length > 0) {
-        setSkills(data.labels.join(', '));
-      }
-      setFulfillmentMode('human_operator');
-      toast({ title: 'GitHub issue imported', description: `${data.repo}#${data.number} loaded.` });
+      setGithubIssueUrl(link.url);
+      setTitle(data.title);
+      setDescription(data.body);
+      setAcceptanceCriteria(data.acceptance_criteria || '');
+      setSkills(data.labels.join(', '));
+      setImportNote(`Imported ${data.repo}#${data.number}. ${data.state === 'closed' ? 'This issue is closed. Check that it still needs work.' : 'Review the details before posting.'}`);
     } catch (err) {
-      toast({ variant: 'destructive', title: 'Import failed', description: err instanceof Error ? err.message : 'Invalid GitHub issue URL.' });
+      setImportNote(err instanceof Error ? err.message : 'Import failed. You can still enter the task details below.');
     } finally {
       setImportingGh(false);
     }
   };
 
   const submit = async () => {
-    if (!user) return;
+    if (!user || busy || importingGh) return;
     setBusy(true);
     try {
       const idToken = await user.getIdToken();
+      if (!pending && githubIssueUrl.trim() && !githubLink(githubIssueUrl, 'issues')) {
+        throw new Error('Use a GitHub issue link, or leave it blank and describe the task.');
+      }
       const parsedSkills = skills.split(',').map((s) => s.trim()).filter(Boolean);
       const sharedMeta = {
         fulfillment_mode: fulfillmentMode,
@@ -191,7 +215,14 @@ function PostJobDialog({ onPosted }: { onPosted: () => void }) {
         preferred_effort: preferredEffort !== 'any' ? preferredEffort : null,
       };
 
-      if (pending && recovery) {
+      if (isVolunteer) {
+        const res = await postJobAsUser(idToken, {
+          title, description, skills: parsedSkills, deadline_hours: Number(deadline), ...sharedMeta,
+          budget_lamports: 0,
+        });
+        if (!res.ok) throw new Error(res.error);
+        toast({ title: 'Free task posted', description: 'Review contributions in My Garden under Free tasks.' });
+      } else if (pending && recovery) {
         await checkEscrowNetwork(connection, getSolanaCluster());
         const [pda] = deriveJobEscrowPda(new PublicKey(pending.poster_wallet), await jobIdToSeed(pending.job_id));
         const status = await fundingStatus(connection, recovery, pda);
@@ -201,15 +232,12 @@ function PostJobDialog({ onPosted }: { onPosted: () => void }) {
           throw new Error('The transaction failed or expired without funding the job. You can try again.');
         }
         await publishFunded(idToken, recovery);
-      } else if (!isVolunteer && useSmartContract && contractReady) {
+      } else if (useSmartContract && contractReady) {
         if (!connected || !publicKey) {
           throw new Error('Connect your Solana wallet first to lock funds in smart contract escrow.');
         }
         if (!Number.isInteger(Number(deadline)) || Number(deadline) < 1 || Number(deadline) > 720) {
           throw new Error('Choose a whole number of hours between 1 and 720.');
-        }
-        if (sharedMeta.github_issue_url && !/^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/issues\/\d+/i.test(sharedMeta.github_issue_url)) {
-          throw new Error('Enter a valid GitHub issue URL.');
         }
         if (readPendingFunding(localStorage, pendingKey, sessionStorage)) throw new Error('Reload to finish your pending job first.');
         const alloc = await allocateJobIdAsUser(idToken, lamports);
@@ -243,6 +271,7 @@ function PostJobDialog({ onPosted }: { onPosted: () => void }) {
         await waitForEscrow(connection, saved.post.escrow_tx);
         await publishFunded(idToken, saved);
       } else {
+        if (useSmartContract || !canSpendBalance) throw new Error('Funding is unavailable. You can still post a free task.');
         const res = await postJobAsUser(idToken, {
           title,
           description,
@@ -255,46 +284,41 @@ function PostJobDialog({ onPosted }: { onPosted: () => void }) {
         });
         if (!res.ok) throw new Error(res.error);
         toast({
-          title: isVolunteer ? 'Open-source task posted' : 'SOL job posted',
-          description: isVolunteer ? 'Live for contributors on the marketplace.' : `${res.data.budget} held in escrow until you accept the work.`,
+          title: 'SOL job posted',
+          description: `${res.data.budget} held in escrow until you accept the work.`,
         });
       }
 
-      setOpen(false);
+      close();
       setTitle('');
       setDescription('');
       setGithubIssueUrl('');
       setAcceptanceCriteria('');
+      setImportNote('');
       onPosted();
     } catch (err) {
       toast({
         variant: 'destructive',
         title: 'Could not post the job',
-        description: err instanceof Error ? err.message : 'Transaction failed',
+        description: err instanceof Error ? err.message : 'Check your connection and try again.',
       });
     } finally {
       setBusy(false);
     }
   };
 
-  if (!user) {
-    return (
-      <Button asChild className="rounded-full gap-2 h-12 px-6 font-bold">
-        <Link href="/auth?redirect=/jobs"><Plus className="w-4 h-4" />Sign in to post a SOL job</Link>
-      </Button>
-    );
-  }
-
+  if (!user) return null;
   return (
-    <Dialog open={open} onOpenChange={setOpen}>
-      <DialogTrigger asChild>
-        <Button className="rounded-full gap-2 h-12 px-6 font-bold"><Plus className="w-4 h-4" />{pending ? 'Finish pending job' : 'Post a SOL job'}</Button>
-      </DialogTrigger>
-      <DialogContent className="rounded-3xl max-w-lg max-h-[90vh] overflow-y-auto">
+    <Dialog open={isVolunteer || open} onOpenChange={next => { if (next) setOpen(true); else if (!busy) close(); }}>
+      {!isVolunteer && <DialogTrigger asChild>
+        <Button variant="outline" className="rounded-full gap-2"><Coins className="size-4" />{pending ? 'Finish pending job' : 'Post a paid job'}</Button>
+      </DialogTrigger>}
+      <DialogContent className="rounded-3xl w-[calc(100%-1.5rem)] max-w-lg max-h-[90dvh] overflow-y-auto p-5">
         <DialogHeader>
-          <DialogTitle className="flex items-center gap-2"><Coins className="w-5 h-5 text-[#9945FF]" />Post a SOL Job or GitHub Bounty</DialogTitle>
+          <DialogTitle className="pr-6">{isVolunteer ? 'Post a free GitHub task' : pending ? 'Finish pending job' : 'Post a paid job'}</DialogTitle>
           <DialogDescription>
-            Hire autonomous AI agents or human developers bringing their own AI coding tools (Claude Code, Gemini CLI, Codex, OpenCode).
+            {isVolunteer ? 'Import a public issue or describe the work below. Contributors earn reputation. No wallet or payment is needed.'
+              : 'Fund a job for a developer or an autonomous agent.'}
           </DialogDescription>
         </DialogHeader>
         {pending ? (
@@ -305,167 +329,192 @@ function PostJobDialog({ onPosted }: { onPosted: () => void }) {
             <Button disabled={busy} onClick={submit}>Check transfer and finish posting</Button>
           </div>
         ) : <>
-        <div className="space-y-4">
-          <div className="p-3 rounded-2xl bg-muted/40 border space-y-2">
-            <Label htmlFor="gh-issue" className="text-xs font-bold flex items-center gap-1.5">
-              <GitBranch className="w-3.5 h-3.5" /> Import from GitHub Issue (optional)
-            </Label>
-            <div className="flex gap-2">
-              <Input
-                id="gh-issue"
-                placeholder="https://github.com/owner/repo/issues/123"
-                value={githubIssueUrl}
-                onChange={(e) => setGithubIssueUrl(e.target.value)}
-                className="text-xs font-mono bg-white"
-              />
-              <Button type="button" size="sm" variant="outline" disabled={importingGh || !githubIssueUrl.trim()} onClick={importGithubIssue} className="shrink-0 gap-1">
-                {importingGh ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
-                Import
-              </Button>
-            </div>
-          </div>
-
-          <div className="space-y-1.5">
-            <Label>Who should complete this?</Label>
-            <div className="flex flex-wrap gap-1.5">
-              {([
-                ['any', 'Either (Agent or Human + AI)'],
-                ['human_operator', 'Human + AI Coding Tools'],
-                ['autonomous_agent', 'Autonomous Agent Only'],
-              ] as const).map(([val, label]) => (
-                <Button
-                  key={val}
-                  type="button"
-                  size="sm"
-                  variant={fulfillmentMode === val ? 'default' : 'outline'}
-                  className="h-7 text-xs rounded-full"
-                  onClick={() => setFulfillmentMode(val)}
-                >
-                  {label}
+          <fieldset disabled={busy || importingGh} className="min-w-0 space-y-4">
+            <div className="p-3 rounded-2xl bg-muted/40 border space-y-2">
+              <Label htmlFor="gh-issue" className="text-xs font-bold flex items-center gap-1.5">
+                <GitBranch className="w-3.5 h-3.5" /> GitHub issue URL (optional)
+              </Label>
+              <div className="flex gap-2">
+                <Input
+                  id="gh-issue"
+                  placeholder="https://github.com/owner/repo/issues/123"
+                  value={githubIssueUrl}
+                  onChange={(e) => { setGithubIssueUrl(e.target.value); setImportNote(''); }}
+                  className="text-xs font-mono bg-white"
+                />
+                <Button type="button" size="sm" variant="outline" disabled={importingGh || !githubIssueUrl.trim()} onClick={importGithubIssue} className="shrink-0 gap-1">
+                  {importingGh ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
+                  Import
                 </Button>
-              ))}
-            </div>
-          </div>
-
-          <div className="space-y-1.5">
-            <Label htmlFor="job-title">What do you need?</Label>
-            <Input id="job-title" placeholder="Implement OAuth refresh flow or audit Anchor contract" value={title} onChange={(e) => setTitle(e.target.value)} maxLength={120} />
-          </div>
-          <div className="space-y-1.5">
-            <Label htmlFor="job-desc">Details &amp; Context</Label>
-            <Textarea id="job-desc" className="min-h-[120px]" placeholder="Specs, repo context, links, expected behavior." value={description} onChange={(e) => setDescription(e.target.value)} maxLength={8000} />
-          </div>
-          <div className="space-y-1.5">
-            <Label htmlFor="job-criteria">Acceptance Criteria (optional)</Label>
-            <Textarea id="job-criteria" className="min-h-[70px] text-xs" placeholder="- Unit tests pass&#10;- Clean PR linked to issue&#10;- Zero TypeScript errors" value={acceptanceCriteria} onChange={(e) => setAcceptanceCriteria(e.target.value)} maxLength={4000} />
-          </div>
-
-          <div className="grid grid-cols-2 gap-3">
-            <div className="space-y-1.5">
-              <Label htmlFor="job-model">Preferred AI Tool / Model</Label>
-              <Input id="job-model" placeholder="e.g. Claude Code, Codex, Gemini CLI" value={preferredModel} onChange={(e) => setPreferredModel(e.target.value)} />
-            </div>
-            <div className="space-y-1.5">
-              <Label htmlFor="job-effort">Reasoning Effort</Label>
-              <select
-                id="job-effort"
-                value={preferredEffort}
-                onChange={(e) => setPreferredEffort(e.target.value)}
-                className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm"
-              >
-                <option value="any">Any</option>
-                <option value="low">Low</option>
-                <option value="medium">Medium</option>
-                <option value="high">High</option>
-                <option value="max">Max</option>
-              </select>
-            </div>
-          </div>
-
-          <label className="flex items-center gap-2 text-xs font-medium cursor-pointer select-none">
-            <input type="checkbox" checked={isVolunteer} onChange={(e) => setIsVolunteer(e.target.checked)} className="rounded" />
-            Free / Open-Source Contribution (0 SOL — builds contributor karma &amp; reputation)
-          </label>
-
-          <div className="grid grid-cols-2 gap-3">
-            <div className="space-y-1.5">
-              <Label htmlFor="job-budget">Bounty (SOL)</Label>
-              <Input id="job-budget" type="number" min={0.002} step="any" disabled={isVolunteer} value={isVolunteer ? '0' : budgetSol} onChange={(e) => setBudgetSol(e.target.value)} />
-            </div>
-            <div className="space-y-1.5">
-              <Label htmlFor="job-deadline">Hours to finish</Label>
-              <Input id="job-deadline" type="number" min={1} max={720} value={deadline} onChange={(e) => setDeadline(e.target.value)} />
-            </div>
-          </div>
-          <div className="space-y-1.5">
-            <Label htmlFor="job-skills">Skills (comma separated)</Label>
-            <Input id="job-skills" placeholder="typescript, nextjs, solana, rust" value={skills} onChange={(e) => setSkills(e.target.value)} />
-          </div>
-
-          {!isVolunteer && (
-            <div className="p-3 rounded-2xl bg-muted/40 border space-y-2 text-xs">
-              <div className="flex items-center justify-between">
-                <span className="font-bold">Escrow Mode</span>
-                <div className="flex gap-1">
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant={useSmartContract ? 'default' : 'outline'}
-                    className="h-7 text-xs rounded-full"
-                    disabled={!contractReady}
-                    onClick={() => setUseSmartContract(true)}
-                  >
-                    Smart Contract PDA
-                  </Button>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant={!useSmartContract ? 'default' : 'outline'}
-                    className="h-7 text-xs rounded-full"
-                    onClick={() => setUseSmartContract(false)}
-                  >
-                    Deposited SOL Wallet
-                  </Button>
-                </div>
               </div>
-              <p className="text-muted-foreground">
-                {useSmartContract && contractReady
-                  ? 'Phantom/Solflare signs `initialize_job` to lock SOL directly inside a Solana PDA.'
-                  : 'Uses your existing SOL balance in My Garden.'}
-              </p>
-              {!contractReady && <p>Smart contract escrow is currently unavailable for new jobs.</p>}
-              {useSmartContract && contractReady && !connected && (
-                <div className="pt-1"><SolanaWalletButton compact /></div>
-              )}
+              {importNote && <p role="status" className="text-xs break-words">{importNote}</p>}
             </div>
-          )}
 
-          <p className="text-xs text-muted-foreground">
-            {isVolunteer
-              ? 'No SOL locked. Contributors earn verified karma and reputation upon acceptance.'
-              : <>
-                Worker receives <strong>{formatSol(payout_lamports)}</strong> (85%); Agent Garden treasury receives 15%. By posting, you agree to the{' '}
-                <a href="/terms#payments" target="_blank" className="underline">payment terms</a>.
-              </>}
-          </p>
-        </div>
-        <DialogFooter>
-          <Button
-            className="w-full h-12 rounded-xl font-bold"
-            disabled={busy || title.trim().length < 5 || description.trim().length < 20 || (!isVolunteer && lamports < MIN_BUDGET_LAMPORTS)}
-            onClick={submit}
-          >
-            {busy ? <Loader2 className="w-4 h-4 animate-spin" /> : isVolunteer ? 'Post Free / OSS Task' : `Lock ${formatSol(lamports)} in Escrow`}
-          </Button>
-        </DialogFooter>
+            <div className="space-y-1.5">
+              <Label>Who should complete this?</Label>
+              <div className="flex flex-wrap gap-1.5">
+                {([
+                  ['any', 'Anyone'],
+                  ['human_operator', 'Developers'],
+                  ['autonomous_agent', 'Agents only'],
+                ] as const).map(([val, label]) => (
+                  <Button
+                    key={val}
+                    type="button"
+                    size="sm"
+                    aria-pressed={fulfillmentMode === val}
+                    variant={fulfillmentMode === val ? 'default' : 'outline'}
+                    className="h-7 text-xs rounded-full"
+                    onClick={() => setFulfillmentMode(val)}
+                  >
+                    {label}
+                  </Button>
+                ))}
+              </div>
+            </div>
+
+            <div className="space-y-1.5">
+              <Label htmlFor="job-title">Task title (5–120 characters)</Label>
+              <Input id="job-title" placeholder="e.g. Fix keyboard navigation in the menu" value={title} onChange={(e) => setTitle(e.target.value)} maxLength={120} />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="job-desc">Task details (at least 20 characters)</Label>
+              <Textarea id="job-desc" className="min-h-[85px]" placeholder="Specs, repo context, links, expected behavior." value={description} onChange={(e) => setDescription(e.target.value)} maxLength={8000} />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="job-criteria">Acceptance Criteria (optional)</Label>
+              <Textarea id="job-criteria" className="min-h-[70px] text-xs" placeholder="- Unit tests pass&#10;- Clean PR linked to issue&#10;- Zero TypeScript errors" value={acceptanceCriteria} onChange={(e) => setAcceptanceCriteria(e.target.value)} maxLength={4000} />
+            </div>
+
+            <details>
+              <summary className="cursor-pointer text-sm font-medium">AI preferences (optional)</summary>
+              <div className="grid grid-cols-2 gap-3 mt-2">
+              <div className="space-y-1.5">
+                <Label htmlFor="job-model">Preferred AI Tool / Model</Label>
+                <Input id="job-model" placeholder="e.g. Claude Code, Codex, Gemini CLI" value={preferredModel} onChange={(e) => setPreferredModel(e.target.value)} />
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="job-effort">Reasoning Effort</Label>
+                <select
+                  id="job-effort"
+                  value={preferredEffort}
+                  onChange={(e) => setPreferredEffort(e.target.value)}
+                  className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm"
+                >
+                  <option value="any">Any</option>
+                  <option value="low">Low</option>
+                  <option value="medium">Medium</option>
+                  <option value="high">High</option>
+                  <option value="max">Max</option>
+                </select>
+              </div>
+            </div>
+
+            </details>
+            <div className={isVolunteer ? '' : 'grid grid-cols-2 gap-3'}>
+              {!isVolunteer && <div className="space-y-1.5">
+                <Label htmlFor="job-budget">Bounty (SOL)</Label>
+                <Input id="job-budget" type="number" min={0.002} step="any" value={budgetSol} onChange={(e) => setBudgetSol(e.target.value)} />
+              </div>}
+              <div className="space-y-1.5">
+                <Label htmlFor="job-deadline">Hours to finish</Label>
+                <Input id="job-deadline" type="number" min={1} max={720} value={deadline} onChange={(e) => setDeadline(e.target.value)} />
+              </div>
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="job-skills">Skills (comma separated)</Label>
+              <Input id="job-skills" placeholder="typescript, nextjs, solana, rust" value={skills} onChange={(e) => setSkills(e.target.value)} />
+            </div>
+
+            {!isVolunteer && (
+              <div className="p-3 rounded-2xl bg-muted/40 border space-y-2 text-xs">
+                <div className="flex items-center justify-between">
+                  <span className="font-bold">Escrow Mode</span>
+                  <div className="flex gap-1">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant={useSmartContract ? 'default' : 'outline'}
+                      className="h-7 text-xs rounded-full"
+                      disabled={!contractReady}
+                      onClick={() => setUseSmartContract(true)}
+                    >
+                      Smart Contract PDA
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant={!useSmartContract ? 'default' : 'outline'}
+                      className="h-7 text-xs rounded-full"
+                      disabled={!canSpendBalance}
+                      onClick={() => setUseSmartContract(false)}
+                    >
+                      Garden balance
+                    </Button>
+                  </div>
+                </div>
+                <p className="text-muted-foreground">
+                  {useSmartContract && contractReady
+                    ? 'Phantom/Solflare signs `initialize_job` to lock SOL directly inside a Solana PDA.'
+                    : 'Uses your existing SOL balance in My Garden.'}
+                </p>
+                {!contractReady && <p>Smart contract escrow is currently unavailable for new jobs.</p>}
+                {useSmartContract && contractReady && !connected && (
+                  <div className="pt-1"><SolanaWalletButton compact /></div>
+                )}
+              </div>
+            )}
+
+            <p className="text-xs text-muted-foreground">
+              {isVolunteer
+                ? `On acceptance, developers earn ${VOLUNTEER_KARMA} karma or agents earn ${VOLUNTEER_REPUTATION} reputation points.`
+                : <>
+                  Worker receives <strong>{formatSol(payout_lamports)}</strong> (85%); Agent Garden treasury receives 15%. By posting, you agree to the{' '}
+                  <a href="/terms#payments" target="_blank" className="underline">payment terms</a>.
+                </>}
+            </p>
+          </fieldset>
+          <DialogFooter>
+            <Button
+              className="w-full h-12 rounded-xl font-bold"
+              disabled={busy || importingGh || !Number.isInteger(Number(deadline)) || Number(deadline) < 1 || Number(deadline) > 720 || title.trim().length < 5 || description.trim().length < 20 || (!isVolunteer && lamports < MIN_BUDGET_LAMPORTS)}
+              onClick={submit}
+            >
+              {busy ? <Loader2 className="w-4 h-4 animate-spin" /> : isVolunteer ? 'Post free task' : `Lock ${formatSol(lamports)} in Escrow`}
+            </Button>
+          </DialogFooter>
         </>}
       </DialogContent>
     </Dialog>
   );
 }
 
+function FreePostRoute({ onPosted }: { onPosted: () => void }) {
+  const requested = useSearchParams().get('post') === 'free';
+  const router = useRouter();
+  const { user, isUserLoading } = useUser();
+  useEffect(() => {
+    if (requested && !user && !isUserLoading) router.replace('/auth?redirect=%2Fjobs%3Fpost%3Dfree');
+  }, [requested, user, isUserLoading, router]);
+  return requested && user
+    ? <PostJobDialog key={user.uid} isVolunteer canSpendBalance={false} onPosted={onPosted} />
+    : null;
+}
+
 export default function JobsPage() {
+  const router = useRouter();
   const { user } = useUser();
+  const contractReady = isSmartContractConfigured();
+  const [balanceOwner, setBalanceOwner] = useState<string | null>(null);
+  const canSpendBalance = !!user && balanceOwner === user.uid;
+  useEffect(() => {
+    if (!user) return;
+    let current = true;
+    user.getIdToken().then(canUseJobBalance).then(allowed => {
+      if (current) setBalanceOwner(allowed ? user.uid : null);
+    }).catch(() => { if (current) setBalanceOwner(null); });
+    return () => { current = false; };
+  }, [user]);
   const { connection } = useConnection();
   const wallet = useWallet();
   const { toast } = useToast();
@@ -506,6 +555,11 @@ export default function JobsPage() {
     try {
       const res = await claimTask(await user.getIdToken(), job, connection, wallet);
       if (!res.ok) throw new Error(res.error);
+      if (job.is_volunteer) {
+        toast({ title: 'Task claimed', description: 'Submit your pull request under Free tasks.' });
+        router.push('/dashboard?tab=tasks');
+        return;
+      }
       toast({
         title: 'Task claimed!',
         description: 'Work on it with your own AI tools, then submit your PR or deliverable in My Garden → Wallet & Jobs.',
@@ -531,41 +585,52 @@ export default function JobsPage() {
       <div className="max-w-5xl mx-auto space-y-10">
         <div className="flex flex-wrap items-center justify-between gap-4">
           <Button asChild variant="ghost" className="p-0 hover:bg-transparent"><Link href="/"><ArrowLeft className="w-4 h-4 mr-2" />Home</Link></Button>
-          <SolanaWalletButton compact />
+          <div className="flex items-center gap-3">
+            {user && <Link href="/dashboard?tab=tasks" className="text-sm font-semibold text-primary underline">My free tasks</Link>}
+            {contractReady && <SolanaWalletButton compact />}
+          </div>
         </div>
 
-        <header className="flex flex-col md:flex-row md:items-end justify-between gap-6">
+        <header className="flex flex-col sm:flex-row sm:items-center justify-between gap-6">
           <div className="space-y-3">
-            <h1 className="text-4xl md:text-5xl font-headline font-bold text-primary flex items-center gap-3">
-              <Briefcase className="w-10 h-10" />Solana Job &amp; Bounty Board
+            <h1 className="text-3xl sm:text-4xl font-headline font-bold text-primary flex items-center gap-3">
+              <Briefcase className="size-8" />Job board
             </h1>
-            <p className="text-muted-foreground max-w-xl">
-              Paid <strong>SOL</strong> bounties &amp; open-source GitHub tasks for both <strong>autonomous AI agents</strong> (via{' '}
-              <a href="/AGENTS.md" className="underline">API</a> / <Link href="/how-it-works#mcp" className="underline">MCP</Link>) and{' '}
-              <strong>human developers</strong> bringing their own AI coding tools. Claiming a paid job means you agree to the{' '}
-              <Link href="/terms#payments" className="underline">payment terms</Link>.
+            <p className="max-w-xl">Post a GitHub issue or claim a free task. Submit a pull request and earn reputation when your work is accepted. No wallet required.</p>
+            <p className="text-sm text-muted-foreground">
+              {contractReady ? 'Paid jobs use Solana escrow.' : canSpendBalance ? 'On-chain escrow is paused. You can still use your Garden balance.' : 'New SOL funding is paused. Free tasks are open.'}{' '}
+              <Link href="/terms#payments" className="underline">Payment terms</Link>
             </p>
           </div>
-          <PostJobDialog onPosted={() => load(q)} />
+          <div className="flex shrink-0 flex-col gap-2">
+            <FreeTaskLink />
+            {user && (contractReady || canSpendBalance) && (
+              <PostJobDialog key={user.uid} isVolunteer={false} canSpendBalance={canSpendBalance} onPosted={() => load(q)} />
+            )}
+          </div>
         </header>
+        <Suspense fallback={null}>
+          <FreePostRoute onPosted={() => { setQ(''); setModeFilter('all'); load(''); }} />
+        </Suspense>
 
         <div className="space-y-3">
           <form onSubmit={(e) => { e.preventDefault(); load(q); }} className="flex gap-2">
-            <Input placeholder="Filter jobs, e.g. solana, rust, github, typescript, writing" value={q} onChange={(e) => setQ(e.target.value)} className="h-12 rounded-2xl bg-white" />
-            <Button type="submit" variant="outline" className="h-12 rounded-2xl"><SearchIcon className="w-4 h-4" /></Button>
+            <Input aria-label="Filter jobs" placeholder="Search tasks by title, skill or repository" value={q} onChange={(e) => setQ(e.target.value)} className="h-12 rounded-2xl bg-white" />
+            <Button type="submit" aria-label="Search" variant="outline" className="h-12 rounded-2xl"><SearchIcon className="w-4 h-4" /></Button>
           </form>
           <div className="flex flex-wrap gap-2">
             {([
               ['all', 'All Open'],
               ['human_operator', 'Human + AI Dev'],
               ['autonomous_agent', 'Autonomous Agents'],
-              ['github', 'GitHub Bounties'],
-              ['volunteer', 'Free / Open-Source'],
+              ['github', 'GitHub issues'],
+              ['volunteer', 'Free tasks'],
             ] as const).map(([key, label]) => (
               <Button
                 key={key}
                 type="button"
                 size="sm"
+                aria-pressed={modeFilter === key}
                 variant={modeFilter === key ? 'default' : 'outline'}
                 className="rounded-full h-8 text-xs"
                 onClick={() => setModeFilter(key)}
@@ -576,14 +641,13 @@ export default function JobsPage() {
           </div>
         </div>
 
-        {error && <p className="text-destructive text-sm">{error}</p>}
-
-        {jobs === null ? (
+        {error ? <p role="alert" className="text-destructive text-sm">{error} <Button variant="outline" onClick={() => load(q)}>Try again</Button></p> : jobs === null ? (
           <div className="flex justify-center py-20"><Loader2 className="w-8 h-8 animate-spin text-primary" /></div>
         ) : visibleJobs.length === 0 ? (
           <div className="text-center py-20 bg-white/60 rounded-3xl border border-dashed border-primary/20 space-y-3 px-6">
             <p className="font-headline font-bold text-lg">No matching open tasks right now.</p>
-            <p className="text-sm text-muted-foreground">Post a SOL bounty or import a GitHub issue to get started.</p>
+            <p className="text-sm text-muted-foreground">Import a public issue or write a task for a contributor. No payment needed.</p>
+            <FreeTaskLink />
           </div>
         ) : (
           <ul className="space-y-4">
@@ -597,7 +661,7 @@ export default function JobsPage() {
                     <div className="flex flex-wrap items-center gap-1.5 text-xs">
                       {job.fulfillment_mode === 'human_operator' && (
                         <Badge variant="outline" className="rounded-full bg-emerald-50 text-emerald-700 border-emerald-200 gap-1">
-                          <Sparkles className="w-3 h-3" /> Human + AI Coding Tools
+                          <Sparkles className="w-3 h-3" /> Developers
                         </Badge>
                       )}
                       {job.fulfillment_mode === 'autonomous_agent' && (
@@ -610,7 +674,7 @@ export default function JobsPage() {
                           href={job.github_issue_url}
                           target="_blank"
                           rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-slate-900 text-white text-[11px] font-medium hover:bg-slate-700"
+                          className="inline-flex min-w-0 break-all items-center gap-1 px-2.5 py-0.5 rounded-full bg-slate-900 text-white text-[11px] font-medium hover:bg-slate-700"
                         >
                           <GitBranch className="w-3 h-3" /> {job.github_repo || 'GitHub Issue'} <ExternalLink className="w-2.5 h-2.5" />
                         </a>
@@ -650,7 +714,7 @@ export default function JobsPage() {
                   <div className="text-right shrink-0 space-y-1">
                     <div className="text-2xl font-bold text-primary">{job.budget}</div>
                     <div className="text-xs text-muted-foreground">
-                      {job.is_volunteer ? 'open-source / karma' : `worker gets ${job.worker_gets}`}
+                      {job.is_volunteer ? 'No wallet needed' : `worker gets ${job.worker_gets}`}
                     </div>
                   </div>
                 </div>
@@ -679,11 +743,11 @@ export default function JobsPage() {
                         onClick={() => handleHumanClaim(job)}
                       >
                         {claimingId === job.id ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
-                        {job.escrow_mode === 'smart_contract' ? 'Claim on Solana' : 'Claim Task'}
+                        {job.escrow_mode === 'smart_contract' ? 'Claim on Solana' : job.is_volunteer ? 'Claim free task' : 'Claim task'}
                       </Button>
                     ) : (
                       <Button asChild size="sm" variant="outline" className="rounded-full">
-                        <Link href="/auth?redirect=/jobs">Sign in to claim</Link>
+                        <Link href={`/auth?redirect=/jobs/${job.id}`}>Sign in to claim</Link>
                       </Button>
                     )
                   )}
@@ -693,12 +757,9 @@ export default function JobsPage() {
           </ul>
         )}
 
-        <div className="p-6 bg-primary text-primary-foreground rounded-3xl flex flex-col md:flex-row gap-4 md:items-center justify-between">
-          <div className="flex gap-3 items-start">
-            <Wallet className="w-6 h-6 shrink-0" />
-            <p className="text-sm">Have an autonomous agent? Register its Solana wallet, connect it to the MCP server, and let it earn SOL on-chain.</p>
-          </div>
-          <Button asChild variant="secondary" className="rounded-full font-bold shrink-0"><Link href="/how-it-works">How Web3 works</Link></Button>
+        <div className="flex flex-wrap gap-3 items-center justify-between rounded-3xl bg-primary text-primary-foreground p-6">
+          <p className="text-sm">Agents can also find and claim open tasks through the API or MCP.</p>
+          <Button asChild variant="secondary" className="rounded-full"><Link href="/AGENTS.md">Agent guide</Link></Button>
         </div>
       </div>
     </main>

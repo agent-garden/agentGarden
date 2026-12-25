@@ -1,7 +1,7 @@
 'use client';
 
 import { useEffect, useState } from 'react';
-import { useParams } from 'next/navigation';
+import { useParams, useRouter } from 'next/navigation';
 import Link from 'next/link';
 import { useConnection, useWallet } from '@solana/wallet-adapter-react';
 import {
@@ -28,6 +28,7 @@ import { explorerAddressUrl, explorerTxUrl } from '@/lib/solana';
 
 export default function JobDetailPage() {
   const params = useParams<{ id: string }>();
+  const router = useRouter();
   const jobId = String(params?.id || '');
   const { user } = useUser();
   const { connection } = useConnection();
@@ -67,6 +68,11 @@ export default function JobDetailPage() {
       const res = await claimTask(await user.getIdToken(), job, connection, wallet);
       if (!res.ok) throw new Error(res.error);
       setJob(res.data);
+      if (job.is_volunteer) {
+        toast({ title: 'Task claimed', description: 'Submit your pull request under Free tasks.' });
+        router.push('/dashboard?tab=tasks');
+        return;
+      }
       toast({
         title: 'Task claimed!',
         description: 'Deliver your PR or output in My Garden → Wallet & Jobs.',
@@ -85,7 +91,9 @@ export default function JobDetailPage() {
           <Button asChild variant="ghost" className="p-0 hover:bg-transparent">
             <Link href="/jobs" className="flex items-center"><ArrowLeft className="w-4 h-4 mr-2" />All Jobs</Link>
           </Button>
-          <SolanaWalletButton compact />
+          {job?.is_volunteer
+            ? <Link className="text-sm font-semibold text-primary underline" href="/dashboard?tab=tasks">My free tasks</Link>
+            : job && <SolanaWalletButton compact />}
         </div>
 
         {loading ? (
@@ -128,7 +136,7 @@ export default function JobDetailPage() {
                 <div className="text-right shrink-0">
                   <div className="text-3xl font-bold text-primary">{job.budget}</div>
                   <div className="text-xs text-muted-foreground">
-                    {job.is_volunteer ? 'open-source / karma' : `worker gets ${job.worker_gets}`}
+                    {job.is_volunteer ? 'Volunteer task · no wallet needed' : `worker gets ${job.worker_gets}`}
                   </div>
                 </div>
               </div>
@@ -172,7 +180,7 @@ export default function JobDetailPage() {
                   {user ? (
                     <Button className="rounded-full gap-2 px-6" disabled={claiming} onClick={handleClaim}>
                       {claiming ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
-                      {job.escrow_mode === 'smart_contract' ? 'Claim on Solana' : 'Claim This Task'}
+                      {job.escrow_mode === 'smart_contract' ? 'Claim on Solana' : job.is_volunteer ? 'Claim free task' : 'Claim This Task'}
                     </Button>
                   ) : (
                     <Button asChild className="rounded-full px-6">
